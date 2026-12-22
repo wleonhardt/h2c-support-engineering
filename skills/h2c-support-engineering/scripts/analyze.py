@@ -6,6 +6,7 @@
 
 import argparse
 import hashlib
+import io
 import itertools
 import json
 import math
@@ -105,7 +106,7 @@ def open_plate(path, plate):
             name = names[0] if plate is None else f"Metadata/plate_{plate}.gcode"
             if names.count(name) != 1:
                 raise ValueError(f"Missing or duplicate {name}")
-            with archive.open(name) as stream:
+            with io.BufferedReader(archive.open(name), 1 << 20) as stream:
                 yield stream, name
 
 
@@ -150,6 +151,7 @@ def layers(stream, info, stop_after=None):
     digest = hashlib.sha256()
     layer = None
     z = None
+    z_offset = 0.0
     x = y = width = role = expected = None
     relative_e = False
     absolute_xy = True
@@ -222,8 +224,10 @@ def layers(stream, info, stop_after=None):
             layer and cmd == "G92" and ("X" in code or "Y" in code)
         ):
             raise ValueError(f"Unsupported coordinate mode {cmd}")
-        elif cmd == "G92" and "Z" in code:
-            z = None
+        elif layer and cmd == "G92" and "Z" in code:
+            # The nozzle stays put. Future absolute Z uses the new origin.
+            reset = dict(WORD.findall(code)).get("Z")
+            z_offset = z - float(reset) if z is not None and reset is not None else None
         elif layer and cmd in ("G0", "G1", "G2", "G3"):
             start = x, y
             old_z = z
@@ -235,7 +239,8 @@ def layers(stream, info, stop_after=None):
                 x, y, e = map(float, match.groups())
             else:
                 words = {a: float(b) for a, b in WORD.findall(code)}
-                z = words.get("Z", z)
+                if "Z" in words:
+                    z = words["Z"] + z_offset if z_offset is not None else None
                 x, y = words.get("X", x), words.get("Y", y)
                 e = words.get("E", 0)
                 if words.keys().isdisjoint("XYIJ"):
@@ -366,6 +371,14 @@ def backing(patch, history, underside, count):
     return None
 
 
+@dataclass
+class Branch:
+    # Descendants share the origin's extrema, but each has its own previous section.
+    run: dict
+    area: float
+    junction: float
+
+
 class SupportCheck:
     """Follow overlapping narrow support footprints up the build, including interfaces."""
 
@@ -405,9 +418,20 @@ class SupportCheck:
                 for v in centers[i] + (support.x, support.y)
             ]
             if parents:
-                # At a merge continue the longest run. At a split keep the
-                # highest descendant per origin instead of repeating alerts.
-                run = min(parents, key=lambda r: r["start"]).copy()
+                parent = min(
+                    parents,
+                    key=lambda b: (
+                        b.run["start"],
+                        b.run["component"],
+                        -b.area,
+                        b.junction,
+                    ),
+                )
+                run = parent.run
+                last_junction = parent.junction
+                drop = round(100 * (1 - area / parent.area), 1)
+                if drop > run["largest_drop_pct"]:
+                    run.update(largest_drop_pct=drop, drop_layer=layer.number)
                 overlap_pct = round(100 * np.count_nonzero(under) / pixels, 2)
                 if overlap_pct < run["min_overlap_pct"]:
                     run.update(min_overlap_pct=overlap_pct, overlap_layer=layer.number)
@@ -415,6 +439,7 @@ class SupportCheck:
                     run["max_offset_mm"], round(math.dist(xy, run["xy_mm"]), 3)
                 )
             else:
+                last_junction = round(bottom, 4)
                 overlap = np.count_nonzero(under) if continuing else 0
                 run = {
                     "component": i,
@@ -432,34 +457,37 @@ class SupportCheck:
                     )
                     if model and -0.001 <= bottom - model_z <= LOOKBACK_MM
                     else None,
-                    "last_junction_mm": round(bottom, 4),
                     "max_between_junctions_mm": 0,
                     "min_area_mm2": area,
                     "min_width_mm": width,
                     "largest_drop_pct": 0,
-                    "last_area_mm2": area,
                     "neck_layer": layer.number,
                 }
             if junction:
-                run["last_junction_mm"] = round(bottom, 4)
+                last_junction = round(bottom, 4)
             run["max_between_junctions_mm"] = max(
                 run["max_between_junctions_mm"],
-                round(layer.z - run["last_junction_mm"], 4),
+                round(layer.z - last_junction, 4),
             )
             run["max_width_mm"] = max(run["max_width_mm"], round(width, 3))
             if area < run["min_area_mm2"]:
                 run.update(min_area_mm2=area, neck_layer=layer.number)
-            drop = round(100 * (1 - area / run["last_area_mm2"]), 1)
-            if drop > run["largest_drop_pct"]:
-                run.update(largest_drop_pct=drop, drop_layer=layer.number)
-            run["last_area_mm2"] = area
             run["min_width_mm"] = min(width, run["min_width_mm"])
-            runs[i] = run
+            runs[i] = Branch(run, area, last_junction)
             rise = layer.z - run["bottom_mm"]
             if rise >= RISE_MM - 1e-5:
                 key = run["start"], run["component"]
+                # For equally high tips report the smaller final section.
+                prior = self.events.get(key)
+                if prior and prior["last"] == layer.number:
+                    area, last_junction = min(
+                        (area, last_junction),
+                        (prior["last_area_mm2"], prior["last_junction_mm"]),
+                    )
                 self.events[key] = dict(
                     run,
+                    last_area_mm2=area,
+                    last_junction_mm=last_junction,
                     bottom_mm=round(run["bottom_mm"], 4),
                     last=layer.number,
                     top_mm=round(layer.z, 4),
@@ -755,7 +783,8 @@ class Body:
     """Combine deposited volume once, even when branches split and rejoin."""
 
     def __init__(self, sid, patch, bed, scale):
-        self.ids = {sid}
+        self.representative = sid
+        self.ids = [sid]
         self.moment = np.zeros(4)
         self.hull = None
         self.result = {"contact_mm2": 0}
@@ -772,7 +801,8 @@ class Body:
 
     def merge(self, other, bodies):
         self.moment += other.moment
-        self.ids.update(other.ids)
+        self.representative = min(self.representative, other.representative)
+        self.ids.extend(other.ids)
         for j in other.ids:
             bodies[j] = self
         if other.hull is not None:
@@ -804,9 +834,9 @@ class Body:
                 self.result.update(min_margin_mm=margin, min_layer=n)
 
 
-def crossings(layer, patch, z, scale, kinds, results, snapshot):
+def crossings(layer, targets, z, scale, results, snapshot):
     """Sample straight travel over the preceding surface, trimming 0.5 mm at both ends."""
-    if not layer.travel or not patch or not kinds:
+    if not targets:
         return
     moves = np.asarray(layer.travel)
     delta = moves[:, 2:4] - moves[:, :2]
@@ -818,40 +848,44 @@ def crossings(layer, patch, z, scale, kinds, results, snapshot):
     step = np.arange(index.size) - np.repeat(counts.cumsum() - counts, counts)
     t = (0.5 + step * (length[index] - 1) / (counts[index] - 1)) / length[index]
     xy = moves[index, :2] + delta[index] * t[:, None]
-    x, y = np.rint(xy * scale).astype(int).T
-    x -= patch.x
-    y -= patch.y
-    h, w = patch.pixels.shape
-    valid = np.flatnonzero((x >= 0) & (x < w) & (y >= 0) & (y < h))
-    labels = patch.pixels[y[valid], x[valid]]
-    for kind in sorted(set(kinds.values())):
-        hits = valid[np.isin(labels, [i for i, k in kinds.items() if k == kind])]
-        if not hits.size:
-            continue
-        gap = (
-            moves[index[hits], 4]
-            + t[hits] * (moves[index[hits], 5] - moves[index[hits], 4])
-            - z
-        )
-        lowest = gap.argmin()
-        observation = {
-            "min_gap_mm": round(float(gap[lowest]), 4),
-            "layer": layer.number,
-            "xy_mm": xy[hits[lowest]].round(3).tolist(),
-        }
-        count = len(np.unique(index[hits]))
-        low = len(np.unique(index[hits[gap <= 0.0001]]))
-        if snapshot is not None:
-            snapshot[kind] = dict(observation, moves=count, at_or_below=low)
-        row = results.setdefault(kind, {"moves": 0, "at_or_below": 0})
-        row["moves"] += count
-        row["at_or_below"] += low
-        if observation["min_gap_mm"] < row.get("min_gap_mm", math.inf):
-            row.update(observation)
+    px, py = np.rint(xy * scale).astype(int).T
+    for patch, kinds in targets:
+        x, y = px - patch.x, py - patch.y
+        h, w = patch.pixels.shape
+        valid = np.flatnonzero((x >= 0) & (x < w) & (y >= 0) & (y < h))
+        labels = patch.pixels[y[valid], x[valid]]
+        for kind in sorted(set(kinds.values())):
+            hits = valid[np.isin(labels, [i for i, k in kinds.items() if k == kind])]
+            if not hits.size:
+                continue
+            gap = (
+                moves[index[hits], 4]
+                + t[hits] * (moves[index[hits], 5] - moves[index[hits], 4])
+                - z
+            )
+            lowest = gap.argmin()
+            observation = {
+                "min_gap_mm": round(float(gap[lowest]), 4),
+                "layer": layer.number,
+                "xy_mm": xy[hits[lowest]].round(3).tolist(),
+            }
+            count = len(np.unique(index[hits]))
+            low = len(np.unique(index[hits[gap <= 0.0001]]))
+            if snapshot is not None:
+                snapshot[kind] = dict(observation, moves=count, at_or_below=low)
+            row = results.setdefault(kind, {"moves": 0, "at_or_below": 0})
+            row["moves"] += count
+            row["at_or_below"] += low
+            if observation["min_gap_mm"] < row.get("min_gap_mm", math.inf):
+                row.update(observation)
 
 
 def balance(bodies):
-    return [dict(b.result, start_index=i) for i, b in bodies.items() if i == min(b.ids)]
+    return [
+        dict(b.result, start_index=i)
+        for i, b in bodies.items()
+        if i == b.representative
+    ]
 
 
 def history_matches(report, path):
@@ -930,36 +964,26 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
             raise ValueError(f"Invalid or non-increasing layer heights at {n}")
         snapshot = info.setdefault("layer_crossings", {}) if span_layer == n else None
         if layer.travel:
-            if prev_z == prior_z:
+            targets = []
+            if prev and prev_z == prior_z:
                 kinds = {
                     i: "isolated"
                     if all(not starts[j]["bed"] and not starts[j]["join"] for j in ids)
                     else "model"
                     for i, ids in prev_roots.items()
                 }
-                crossings(
-                    layer,
-                    prev,
-                    prev_z,
-                    scale,
-                    kinds,
-                    info["travel_crossings"],
-                    snapshot,
-                )
+                targets.append((prev, kinds))
             if stability.z == prior_z:
-                crossings(
-                    layer,
-                    stability.previous,
-                    prior_z,
-                    scale,
-                    {
-                        i: "slender_support"
-                        for i, r in stability.runs.items()
-                        if prior_z - r["bottom_mm"] >= RISE_MM - 1e-5
-                    },
-                    info["travel_crossings"],
-                    snapshot,
-                )
+                slender = {
+                    i: "slender_support"
+                    for i, branch in stability.runs.items()
+                    if prior_z - branch.run["bottom_mm"] >= RISE_MM - 1e-5
+                }
+                if slender:
+                    targets.append((stability.previous, slender))
+            crossings(
+                layer, targets, prior_z, scale, info["travel_crossings"], snapshot
+            )
         prior_z = layer.z
         bottom = layer.z - layer.height
         while history and bottom - history[0][1] > LOOKBACK_MM + 0.0001:

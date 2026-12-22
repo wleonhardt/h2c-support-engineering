@@ -31,7 +31,7 @@ Do not infer a physical spool or nozzle assignment from the profile alone.
 
 ## Check stability even with zero flags
 
-Use these v2.3 measurements as prompts for inspection. They leave the exit
+Use these v2.3.1 measurements as prompts for inspection. They leave the exit
 code unchanged. Run `--span-layer N` on the last known upright model layer
 to see `layer_balance` and `layer_crossings` there. Compare aligned revisions.
 
@@ -58,7 +58,8 @@ to see `layer_balance` and `layer_crossings` there. Compare aligned revisions.
   Sampling at up to 0.1 mm intervals omits 0.5 mm at either end, moves
   longer than 1 m, arcs, wipes and same-layer deposition. Check those in
   Preview along with curl and nozzle clearance. A positive gap cannot rule
-  out a strike.
+  out a strike. After a G92 Z reset during the build, travel clearance
+  requires a known nozzle height immediately before the reset.
 
 Optionally pass `--history cases.json` with a private list of objects containing
 `source`, `outcome`, plate G-code `sha256`, `material` (exact filament_type),
@@ -145,7 +146,10 @@ where a later feature uses a different height.
   4 mm. These thresholds prompt manual review and do not predict strength.
   `xy_mm` locates the first narrow section. `bottom_mm` is its underside.
   `last` and `top_mm` follow the highest descendant after a split. At a merge
-  the longest run continues. A broad layer or loss of contact resets the run.
+  the longest run continues. Extrema include every narrow branch from the
+  same origin, even one that ends early. For equally high tips the smaller
+  final section supplies the last area and junction. A broad layer or loss
+  of contact resets the run.
   The box includes voids. Compare rise divided by minimum width,
   deposited area at the start and narrowest section, and the largest
   percentage area drop between layers. Check splits at the reported drop.

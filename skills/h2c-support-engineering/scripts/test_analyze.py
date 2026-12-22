@@ -40,6 +40,7 @@ class TestPaths(unittest.TestCase):
             )
         )
         body, neighbor = report["balance"]
+        self.assertEqual((body["start_index"], neighbor["start_index"]), (0, 2))
         self.assertEqual(body["centroid_mm"][:2], [5, 10])
         self.assertEqual(neighbor["centroid_mm"][:2], [21, 10])
         self.assertAlmostEqual(body["contact_mm2"], 2 * neighbor["contact_mm2"])
@@ -81,6 +82,53 @@ class TestPaths(unittest.TestCase):
             self.assertEqual(row["min_gap_mm"], 0.6)
         self.assertEqual(report["layer_balance"][0]["last"], 3)
         self.assertEqual(report["balance"][0]["last"], 4)
+
+    def test_split_support_keeps_weak_branch_in_either_direction(self):
+        base = [
+            layer(i / 5, 0.2, line(1, 4) + line(10, 20, "Support"))
+            for i in range(1, 100)
+        ]
+        for weak, strong in [((6, 10.1), (16, 20)), ((19.9, 24), (10, 14))]:
+            fork = line(*weak, "Support") + line(*strong, "Support")
+            (tips,) = scan(plate(*base, layer(20, 0.2, fork)))["slender_supports"]
+            self.assertEqual(tips["last_area_mm2"], tips["min_area_mm2"])
+            self.assertAlmostEqual(tips["min_overlap_pct"], 8.51)
+            data = plate(
+                *base, layer(20, 0.2, fork), layer(20.2, 0.2, line(*strong, "Support"))
+            )
+            (run,) = scan(data)["slender_supports"]
+            self.assertEqual(run["last"], 101)
+            self.assertEqual(run["overlap_layer"], 100)
+            self.assertAlmostEqual(run["min_overlap_pct"], 8.51)
+            self.assertAlmostEqual(run["max_offset_mm"], 6.95)
+
+    def test_travel_after_z_resets(self):
+        for before, reset, expected in (
+            ("G1 Z.2\n", "G92 Z0\nG1 Z.2\n", 0.2),
+            ("G1 Z.2\n", "G92 Z0\nG1 Z.2\nG92 Z1\nG1 Z1.3\n", 0.5),
+            ("", "G92 Z0\nG1 Z.2\n", None),
+        ):
+            report = scan(
+                plate(
+                    layer(0.2, 0.2, before + line(1, 5)),
+                    layer(0.4, 0.2, reset + "G0 X3 Y8\nG1 Y12\n"),
+                )
+            )
+            self.assertEqual(
+                report["travel_crossings"].get("model", {}).get("min_gap_mm"), expected
+            )
+
+    def test_travel_across_model_and_slender_support(self):
+        layers = [
+            layer(i / 5, 0.2, line(1, 4) + line(8, 10, "Support"))
+            for i in range(1, 101)
+        ]
+        data = plate(*layers, layer(20.2, 0.2, "G1 Z20.4\nG0 X12 Y10\nG0 X0 Y10\n"))
+        rows = scan(data)["travel_crossings"]
+        self.assertEqual(set(rows), {"model", "slender_support"})
+        for row in rows.values():
+            self.assertEqual(row["moves"], 1)
+            self.assertEqual(row["min_gap_mm"], 0.4)
 
     def test_support_drift(self):
         data = plate(
