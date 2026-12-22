@@ -8,7 +8,7 @@ import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from analyze import analyze, compare, main, open_plate, preview
+from analyze import analyze, compare, history_matches, main, open_plate, preview
 
 
 def line(x, end, role="Outer wall", y=10):
@@ -28,6 +28,108 @@ def scan(data):
 
 
 class TestPaths(unittest.TestCase):
+    def test_balance_split_rejoin_and_disconnected_neighbor(self):
+        feet = line(1, 3) + line(7, 9)
+        deck = line(1, 9)
+        report = scan(
+            plate(
+                *(
+                    layer(round(i * 0.2, 2), 0.2, m + line(20, 22))
+                    for i, m in enumerate((feet, deck, feet, deck), 1)
+                )
+            )
+        )
+        body, neighbor = report["balance"]
+        self.assertEqual(body["centroid_mm"][:2], [5, 10])
+        self.assertEqual(neighbor["centroid_mm"][:2], [21, 10])
+        self.assertAlmostEqual(body["contact_mm2"], 2 * neighbor["contact_mm2"])
+        self.assertGreater(body["margin_mm"], 0)
+
+    def test_overhang_and_unconnected_start(self):
+        report = scan(
+            plate(
+                layer(0.2, 0.2, line(1, 2)), layer(0.4, 0.2, line(1, 12) + line(20, 21))
+            )
+        )
+        body, island = report["balance"]
+        self.assertLess(body["min_margin_mm"], 0)
+        self.assertEqual(body["min_layer"], 2)
+        self.assertNotIn("margin_mm", island)
+
+    def test_travel_crossing_clearance(self):
+        for lift in (0, 0.4):
+            moves = f"G1 Z{0.2 + lift}\nG0 X3 Y8\nG1 Y12\n"
+            data = plate(layer(0.2, 0.2, line(1, 5)), layer(0.4, 0.2, moves))
+            row = scan(data)["travel_crossings"]["model"]
+            self.assertEqual(row["moves"], 1)
+            self.assertEqual(row["at_or_below"], int(not lift))
+            self.assertEqual(row["min_gap_mm"], lift)
+        for move in ("G1 Z.2\nG0 X5 Y12\n", "G0 X3 Y8\nG1 Y12\n"):
+            data = plate(layer(0.2, 0.2, line(1, 5)), layer(0.4, 0.2, move))
+            self.assertFalse(scan(data)["travel_crossings"])
+
+    def test_one_travel_crosses_two_roles(self):
+        data = plate(
+            layer(0.2, 0.2, line(1, 5)),
+            layer(0.4, 0.2, line(1, 5) + line(7, 9)),
+            layer(0.6, 0.2, "G1 Z1\nG0 X11 Y10\nG0 X0 Y10\n" + line(1, 5)),
+            layer(0.8, 0.2, line(1, 5)),
+        )
+        report = analyze(io.BytesIO(data), span_layer=3)
+        self.assertEqual(set(report["layer_crossings"]), {"isolated", "model"})
+        for row in report["layer_crossings"].values():
+            self.assertEqual(row["min_gap_mm"], 0.6)
+        self.assertEqual(report["layer_balance"][0]["last"], 3)
+        self.assertEqual(report["balance"][0]["last"], 4)
+
+    def test_support_drift(self):
+        data = plate(
+            *(
+                layer(
+                    round(i * 0.2, 2),
+                    0.2,
+                    line(1, 5) + line(10, 12, "Support", 10 + i * 0.05),
+                )
+                for i in range(1, 101)
+            )
+        )
+        (run,) = scan(data)["slender_supports"]
+        self.assertAlmostEqual(run["max_offset_mm"], 4.95)
+        self.assertLess(run["min_overlap_pct"], 100)
+
+    def test_private_history_stays_out_of_cache(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            job = root / "job.gcode"
+            history = root / "cases.json"
+            job.write_bytes(plate(layer(0.2, 0.2, line(1, 5))))
+            args = [str(job), "--cache", str(root / "cache")]
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main(args), 0)
+            digest = json.loads(output.getvalue())["sha256"]
+            case = {
+                "sha256": digest,
+                "material": "PLA",
+                "scale": 20,
+                "metrics": {"layers": 1},
+                "source": "sample",
+                "outcome": "private observation",
+            }
+            history.write_text(json.dumps([case]))
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*args, "--history", str(history)]), 0)
+            report = json.loads(output.getvalue())
+            self.assertTrue(report["cache_hit"])
+            self.assertTrue(report["history_matches"][0]["exact_replay"])
+            self.assertNotIn(
+                "private observation", next((root / "cache").iterdir()).read_text()
+            )
+            report["profile"]["filament_type"] = "PLA"
+            report["sha256"] = "a" * 64
+            self.assertFalse(next(history_matches(report, history))["exact_replay"])
+            report["layers"] = 2
+            self.assertFalse(list(history_matches(report, history)))
+
     def test_preprint_exit_code_preserves_report(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "plate.gcode"

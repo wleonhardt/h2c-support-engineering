@@ -77,7 +77,7 @@ FIELDS = {
     "print_sequence",
 }
 MOVE = re.compile(r"G1 X([-+0-9.]+) Y([-+0-9.]+) E([-+0-9.]+)")
-WORD = re.compile(r"([XYEIJ])([-+]?[0-9.]+)")
+WORD = re.compile(r"([XYEIJZ])([-+]?[0-9.]+)")
 LOOKBACK_MM = 1.0
 # Review prompts from the hanging-bin comparison, not material limits.
 NARROW_MM = 4.0
@@ -116,6 +116,7 @@ class Layer:
     height: float = 0
     model: list = field(default_factory=list)
     bridges: list = field(default_factory=list)
+    travel: list = field(default_factory=list)
     supports: list = field(default_factory=list)
 
 
@@ -148,6 +149,7 @@ def finish_hash(stream, digest):
 def layers(stream, info, stop_after=None):
     digest = hashlib.sha256()
     layer = None
+    z = None
     x = y = width = role = expected = None
     relative_e = False
     absolute_xy = True
@@ -220,8 +222,11 @@ def layers(stream, info, stop_after=None):
             layer and cmd == "G92" and ("X" in code or "Y" in code)
         ):
             raise ValueError(f"Unsupported coordinate mode {cmd}")
+        elif cmd == "G92" and "Z" in code:
+            z = None
         elif layer and cmd in ("G0", "G1", "G2", "G3"):
             start = x, y
+            old_z = z
             if not absolute_xy:
                 raise ValueError("Expected absolute XY")
             # Most Studio moves have exactly these three fields.
@@ -230,13 +235,24 @@ def layers(stream, info, stop_after=None):
                 x, y, e = map(float, match.groups())
             else:
                 words = {a: float(b) for a, b in WORD.findall(code)}
+                z = words.get("Z", z)
                 x, y = words.get("X", x), words.get("Y", y)
-                if "E" not in words or words.keys().isdisjoint("XYIJ"):
+                e = words.get("E", 0)
+                if words.keys().isdisjoint("XYIJ"):
                     continue
-                e = words["E"]
-            if not relative_e:
+            if not relative_e and (match or "E" in words):
                 raise ValueError("Expected M83 relative extrusion")
-            if e <= 0:
+            if e == 0:
+                if (
+                    cmd in ("G0", "G1")
+                    and None not in start
+                    and start != (x, y)
+                    and old_z is not None
+                    and math.dist(start, (x, y)) <= 1000
+                ):
+                    layer.travel.append((*start, x, y, old_z, z))
+                continue
+            if e < 0:
                 continue
             if role in AUX:
                 if role == "Brim":
@@ -384,21 +400,29 @@ class SupportCheck:
                 parent_ids = set(np.unique(under)) - {0}
                 junction = len(parent_ids) > 1
                 parents = [self.runs[j] for j in sorted(parent_ids) if j in self.runs]
+            xy = [
+                round(float(v) / self.scale, 3)
+                for v in centers[i] + (support.x, support.y)
+            ]
             if parents:
                 # At a merge continue the longest run. At a split keep the
                 # highest descendant per origin instead of repeating alerts.
                 run = min(parents, key=lambda r: r["start"]).copy()
+                overlap_pct = round(100 * np.count_nonzero(under) / pixels, 2)
+                if overlap_pct < run["min_overlap_pct"]:
+                    run.update(min_overlap_pct=overlap_pct, overlap_layer=layer.number)
+                run["max_offset_mm"] = max(
+                    run["max_offset_mm"], round(math.dist(xy, run["xy_mm"]), 3)
+                )
             else:
                 overlap = np.count_nonzero(under) if continuing else 0
-                cx, cy = centers[i]
                 run = {
                     "component": i,
                     "start": layer.number,
                     "bottom_mm": bottom,
-                    "xy_mm": [
-                        round((support.x + cx) / self.scale, 3),
-                        round((support.y + cy) / self.scale, 3),
-                    ],
+                    "xy_mm": xy,
+                    "min_overlap_pct": 100.0,
+                    "max_offset_mm": 0,
                     "first_width_mm": round(width, 3),
                     "max_width_mm": 0,
                     "first_area_mm2": area,
@@ -727,6 +751,153 @@ def interface_gaps(info):
         }
 
 
+class Body:
+    """Combine deposited volume once, even when branches split and rejoin."""
+
+    def __init__(self, sid, patch, bed, scale):
+        self.ids = {sid}
+        self.moment = np.zeros(4)
+        self.hull = None
+        self.result = {"contact_mm2": 0}
+        if bed:
+            contours, _ = cv2.findContours(
+                patch.pixels.view(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+            )
+            self.hull = cv2.convexHull(np.concatenate(contours)).astype(np.float32)
+            self.hull += (patch.x, patch.y)
+            self.hull /= scale
+            self.result["contact_mm2"] = round(
+                np.count_nonzero(patch.pixels) / scale**2, 4
+            )
+
+    def merge(self, other, bodies):
+        self.moment += other.moment
+        self.ids.update(other.ids)
+        for j in other.ids:
+            bodies[j] = self
+        if other.hull is not None:
+            self.hull = (
+                other.hull
+                if self.hull is None
+                else cv2.convexHull(np.concatenate((self.hull, other.hull)))
+            )
+            self.result["contact_mm2"] = round(
+                self.result["contact_mm2"] + other.result["contact_mm2"], 4
+            )
+            if other.result.get("min_margin_mm", math.inf) < self.result.get(
+                "min_margin_mm", math.inf
+            ):
+                self.result.update(
+                    {k: other.result[k] for k in ("min_margin_mm", "min_layer")}
+                )
+
+    def measure(self, n):
+        x, y, z = self.moment[:3] / self.moment[3]
+        self.result.update(last=n, centroid_mm=[round(float(v), 3) for v in (x, y, z)])
+        if self.hull is not None:
+            margin = round(
+                cv2.pointPolygonTest(self.hull, (float(x), float(y)), True), 3
+            )
+            self.result["margin_mm"] = margin
+            self.result["margin_over_height"] = round(float(margin / z), 4)
+            if margin < self.result.get("min_margin_mm", math.inf):
+                self.result.update(min_margin_mm=margin, min_layer=n)
+
+
+def crossings(layer, patch, z, scale, kinds, results, snapshot):
+    """Sample straight travel over the preceding surface, trimming 0.5 mm at both ends."""
+    if not layer.travel or not patch or not kinds:
+        return
+    moves = np.asarray(layer.travel)
+    delta = moves[:, 2:4] - moves[:, :2]
+    length = np.hypot(*delta.T)
+    counts = np.where(length > 1, np.ceil((length - 1) * 10) + 1, 0).astype(int)
+    index = np.repeat(np.arange(len(moves)), counts)
+    if not index.size:
+        return
+    step = np.arange(index.size) - np.repeat(counts.cumsum() - counts, counts)
+    t = (0.5 + step * (length[index] - 1) / (counts[index] - 1)) / length[index]
+    xy = moves[index, :2] + delta[index] * t[:, None]
+    x, y = np.rint(xy * scale).astype(int).T
+    x -= patch.x
+    y -= patch.y
+    h, w = patch.pixels.shape
+    valid = np.flatnonzero((x >= 0) & (x < w) & (y >= 0) & (y < h))
+    labels = patch.pixels[y[valid], x[valid]]
+    for kind in sorted(set(kinds.values())):
+        hits = valid[np.isin(labels, [i for i, k in kinds.items() if k == kind])]
+        if not hits.size:
+            continue
+        gap = (
+            moves[index[hits], 4]
+            + t[hits] * (moves[index[hits], 5] - moves[index[hits], 4])
+            - z
+        )
+        lowest = gap.argmin()
+        observation = {
+            "min_gap_mm": round(float(gap[lowest]), 4),
+            "layer": layer.number,
+            "xy_mm": xy[hits[lowest]].round(3).tolist(),
+        }
+        count = len(np.unique(index[hits]))
+        low = len(np.unique(index[hits[gap <= 0.0001]]))
+        if snapshot is not None:
+            snapshot[kind] = dict(observation, moves=count, at_or_below=low)
+        row = results.setdefault(kind, {"moves": 0, "at_or_below": 0})
+        row["moves"] += count
+        row["at_or_below"] += low
+        if observation["min_gap_mm"] < row.get("min_gap_mm", math.inf):
+            row.update(observation)
+
+
+def balance(bodies):
+    return [dict(b.result, start_index=i) for i, b in bodies.items() if i == min(b.ids)]
+
+
+def history_matches(report, path):
+    """Only compare the selected dimensions of a recorded case at the same resolution."""
+    metrics = {
+        "base_model_mm2": report["base_model_mm2"],
+        "layers": report["layers"],
+        "max_narrow_rise_mm": report["max_narrow_rise_mm"],
+        "isolation": max(
+            (s.get("isolated_layers", 0) for s in report["starts"]), default=0
+        ),
+        "removal_count": len(report["removal_checks"]),
+    }
+    cases = json.loads(path.read_text())
+    if not isinstance(cases, list):
+        raise ValueError("Expected a history list")  # noqa: TRY004
+    for case in cases:
+        try:
+            values = case["metrics"]
+            if not values or not all(
+                k in metrics and math.isfinite(v) and v >= 0 for k, v in values.items()
+            ):
+                raise ValueError("Invalid history measurements")
+            exact = case["sha256"] == report["sha256"]
+            same = (
+                case["material"] == report["profile"].get("filament_type")
+                and case["scale"] == report["pixels_per_mm"]
+            )
+            item = {
+                "source": case["source"],
+                "outcome": case["outcome"],
+                "exact_replay": exact,
+            }
+            if exact or (
+                same
+                and all(
+                    math.isclose(metrics[k], v, rel_tol=0.1) for k, v in values.items()
+                )
+            ):
+                yield dict(
+                    item, recorded=values, current={k: metrics[k] for k in values}
+                )
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("Invalid history case") from exc
+
+
 def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
     info = {
         "profile": {},
@@ -739,6 +910,8 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         "longest_bridge_mm": 0,
         "base_model_mm2": 0.0,
     }
+    bodies = {}
+    info["travel_crossings"] = {}
     starts = info["starts"]
     removal = RemovalCheck(scale)
     stability = SupportCheck(scale)
@@ -755,6 +928,38 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         n = layer.number
         if not (prior_z < layer.z < math.inf and 0 < layer.height <= layer.z + 0.001):
             raise ValueError(f"Invalid or non-increasing layer heights at {n}")
+        snapshot = info.setdefault("layer_crossings", {}) if span_layer == n else None
+        if layer.travel:
+            if prev_z == prior_z:
+                kinds = {
+                    i: "isolated"
+                    if all(not starts[j]["bed"] and not starts[j]["join"] for j in ids)
+                    else "model"
+                    for i, ids in prev_roots.items()
+                }
+                crossings(
+                    layer,
+                    prev,
+                    prev_z,
+                    scale,
+                    kinds,
+                    info["travel_crossings"],
+                    snapshot,
+                )
+            if stability.z == prior_z:
+                crossings(
+                    layer,
+                    stability.previous,
+                    prior_z,
+                    scale,
+                    {
+                        i: "slender_support"
+                        for i, r in stability.runs.items()
+                        if prior_z - r["bottom_mm"] >= RISE_MM - 1e-5
+                    },
+                    info["travel_crossings"],
+                    snapshot,
+                )
         prior_z = layer.z
         bottom = layer.z - layer.height
         while history and bottom - history[0][1] > LOOKBACK_MM + 0.0001:
@@ -821,6 +1026,8 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
                     if not starts[sid]["bed"] and labels[round(cy), round(cx)] != i:
                         starts[sid]["seed_xy_mm"] = patch.interior(scale)
                     roots[i] = {sid}
+                    bodies[sid] = Body(sid, patch, starts[sid]["bed"], scale)
+                    ids = roots[i]
                 else:
                     ids = set().union(*(prev_roots[j] for j in parents))
                     # A new branch can split. Follow all descendants until one
@@ -835,6 +1042,18 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
                         else:
                             s["last"] = n
                             roots[i].add(j)
+                body = bodies[min(ids)]
+                for j in sorted(ids):
+                    if bodies[j] is not body:
+                        body.merge(bodies[j], bodies)
+                x, y = (centers[i] + (current.x, current.y)) / scale
+                body.moment += np.array([x, y, layer.z - layer.height / 2, 1]) * (
+                    area * layer.height
+                )
+            for body in {bodies[min(group)] for group in roots.values()}:
+                body.measure(n)
+            if span_layer == n:
+                info["layer_balance"] = balance(bodies)
             prev = Patch(current.x, current.y, labels)
             prev_roots = roots
             prev_z = layer.z
@@ -845,6 +1064,7 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         raise ValueError("Requested span layer has no model paths")
     if not starts:
         raise ValueError("No model extrusions detected")
+    info["balance"] = balance(bodies)
     info.update(layers=n, last_support_layer=support_last)
     for s in starts:
         if s["bed"]:
@@ -1031,6 +1251,11 @@ def preview(stream, report, destination):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("file", type=Path)
+    p.add_argument(
+        "--history",
+        type=Path,
+        help="private local JSON cases to compare after scanning",
+    )
     p.add_argument("--plate", type=int)
     p.add_argument(
         "--span-layer",
@@ -1075,6 +1300,8 @@ def main(argv=None):
     cv2.setNumThreads(2)
     try:
         report = scan(args.file, args.plate, args)
+        if args.history:
+            report["history_matches"] = list(history_matches(report, args.history))
         if args.compare:
             plate = args.compare_plate
             if plate is None and args.compare.suffix.lower() != ".gcode":

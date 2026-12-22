@@ -1,6 +1,6 @@
 ---
 name: h2c-support-engineering
-description: Review Bambu Studio H2C supports before printing or after a failure. Scan sliced plates for isolated starts, tall narrow supports, interface gaps and support between lips. Use for PLA or PETG, tower stability, release, annotated previews, comparing Studio settings and diagnosing support failures.
+description: Review Bambu Studio H2C supports before printing or after a failure. Scan sliced plates for isolated starts, tall narrow supports, interface gaps and support between lips. Use for PLA or PETG, tipping, nozzle travel, support stability, release, annotated previews, comparing Studio settings and diagnosing support failures.
 ---
 
 # H2C support engineering
@@ -28,6 +28,47 @@ or revise and reslice. Without the flag a completed scan always returns 0.
 Exit 1 means incomplete analysis. Inspect the dialect or plate selection. Compare
 `member`, `sha256`, layer count, printer, nozzle and filament with the job.
 Do not infer a physical spool or nozzle assignment from the profile alone.
+
+## Check stability even with zero flags
+
+Use these v2.3 measurements as prompts for inspection. They leave the exit
+code unchanged. Run `--span-layer N` on the last known upright model layer
+to see `layer_balance` and `layer_crossings` there. Compare aligned revisions.
+
+- In `balance`, find each connected body's representative `starts[start_index]`.
+  Estimate the centroid from rasterized model area times layer height at
+  uniform density. Feet combine when paths join. Splits retain their common
+  base. Check contact area and signed distance to the model bed contact
+  convex hull. A negative `margin_mm` puts the projected centroid outside.
+  Missing margin means no traced model footing. Inspect the minimum layer
+  (which can precede a merge) and the final margin divided by centroid
+  height. A small positive ratio warrants checking lateral loads. Preview
+  actual support, brim and attachment. The estimate excludes those effects,
+  adhesion, flex and acceleration. A temporary negative margin alone cannot
+  predict a fall.
+- For each slender run inspect `min_overlap_pct`, the smallest percentage
+  of a continuing section over any support immediately below. Check that
+  layer and `max_offset_mm`, the largest centroid shift from the first
+  narrow section. A split can shift the centroid. Trace the load to the bed
+  or model in Preview and check for lateral ties.
+- `travel_crossings` counts straight non-extruding G0/G1 moves with known
+  commanded Z across the previous layer's model, unjoined starts or supports
+  already qualifying as slender. One move can cross several categories.
+  Check `at_or_below` and the lowest interpolated gap at the reported XY.
+  Sampling at up to 0.1 mm intervals omits 0.5 mm at either end, moves
+  longer than 1 m, arcs, wipes and same-layer deposition. Check those in
+  Preview along with curl and nozzle clearance. A positive gap cannot rule
+  out a strike.
+
+Optionally pass `--history cases.json` with a private list of objects containing
+`source`, `outcome`, plate G-code `sha256`, `material` (exact filament_type),
+`scale` (pixels/mm) and a nonempty `metrics` object. Select numeric keys from
+`layers`, `base_model_mm2`, `max_narrow_rise_mm`, `isolation` (longest in
+layers) and `removal_count`. Include dimensions that distinguish the failure.
+`history_matches` separates exact replays from same-material, same-scale
+comparisons within 10% of the larger value on every selected metric. This
+is a search heuristic. Check geometry and settings before drawing conclusions.
+Keep the output private. The cache excludes case records.
 
 ## Choose the relevant guide
 
