@@ -78,7 +78,7 @@ FIELDS = {
     "print_sequence",
 }
 MOVE = re.compile(r"G1 X([-+0-9.]+) Y([-+0-9.]+) E([-+0-9.]+)")
-WORD = re.compile(r"([XYEIJZ])([-+]?[0-9.]+)")
+WORD = re.compile(r"([XYEIJZFPS])([-+]?[0-9.]+)")
 LOOKBACK_MM = 1.0
 # Review prompts from the hanging-bin comparison, not material limits.
 NARROW_MM = 4.0
@@ -118,6 +118,7 @@ class Layer:
     model: list = field(default_factory=list)
     bridges: list = field(default_factory=list)
     travel: list = field(default_factory=list)
+    strokes: list = field(default_factory=list)
     supports: list = field(default_factory=list)
 
 
@@ -151,7 +152,9 @@ def layers(stream, info, stop_after=None):
     digest = hashlib.sha256()
     layer = None
     z = None
-    z_offset = 0.0
+    z_offset = elapsed = 0.0
+    feed = temperature = fan = None
+    new_stroke = True
     x = y = width = role = expected = None
     relative_e = False
     absolute_xy = True
@@ -216,7 +219,15 @@ def layers(stream, info, stop_after=None):
             continue
         code = line.partition(";")[0].strip()
         cmd = code.partition(" ")[0]
-        if cmd in ("M82", "M83"):
+        if cmd.startswith("T") and cmd[1:].isdigit():
+            temperature = None
+        elif cmd in ("M104", "M109", "M106", "M107"):
+            settings = dict(WORD.findall(code))
+            if cmd in ("M104", "M109"):
+                temperature = float(settings["S"]) if "S" in settings else None
+            elif settings.get("P", "1") == "1":
+                fan = 0 if cmd == "M107" else float(settings.get("S", 255))
+        elif cmd in ("M82", "M83"):
             relative_e = cmd == "M83"
         elif cmd in ("G90", "G91"):
             absolute_xy = cmd == "G90"
@@ -239,6 +250,8 @@ def layers(stream, info, stop_after=None):
                 x, y, e = map(float, match.groups())
             else:
                 words = {a: float(b) for a, b in WORD.findall(code)}
+                if "F" in words:
+                    feed = words["F"] / 60 if words["F"] > 0 else None
                 if "Z" in words:
                     z = words["Z"] + z_offset if z_offset is not None else None
                 x, y = words.get("X", x), words.get("Y", y)
@@ -247,6 +260,11 @@ def layers(stream, info, stop_after=None):
                     continue
             if not relative_e and (match or "E" in words):
                 raise ValueError("Expected M83 relative extrusion")
+            began = elapsed
+            if feed and None not in start:
+                elapsed += math.dist(start, (x, y)) / feed
+            if e <= 0:
+                new_stroke = True
             if e == 0:
                 if (
                     cmd in ("G0", "G1")
@@ -255,11 +273,14 @@ def layers(stream, info, stop_after=None):
                     and old_z is not None
                     and math.dist(start, (x, y)) <= 1000
                 ):
-                    layer.travel.append((*start, x, y, old_z, z))
+                    layer.travel.append(
+                        (*start, x, y, old_z, z, len(layer.model), began, elapsed)
+                    )
                 continue
             if e < 0:
                 continue
             if role in AUX:
+                new_stroke = True
                 if role == "Brim":
                     info["brim_moves"] += 1
                 continue
@@ -274,10 +295,23 @@ def layers(stream, info, stop_after=None):
             else:
                 points = [start, (x, y)]
             if role in MODEL:
+                if new_stroke or not layer.strokes or layer.strokes[-1][1] != role:
+                    layer.strokes.append(
+                        (
+                            len(layer.model),
+                            role,
+                            began if feed else None,
+                            feed,
+                            temperature,
+                            fan,
+                        )
+                    )
+                new_stroke = False
                 layer.model.append((points, width, 1))
                 if role in ("Bridge", "Internal bridge"):
                     layer.bridges.append(points)
             elif role in ("Support", "Support transition", "Support interface"):
+                new_stroke = True
                 layer.supports.append(
                     (points, width, 2 if role == "Support interface" else 1)
                 )
@@ -379,6 +413,54 @@ class Branch:
     junction: float
 
 
+def section(patch, scale):
+    """Weak principal second moment of the deposited pixels, including pixel interiors."""
+    m = cv2.moments(patch.pixels.view(np.uint8), binaryImage=True)
+    a, b = m["mu20"], m["mu02"]
+    return ((a + b - math.hypot(a - b, 2 * m["mu11"])) / 2 + m["m00"] / 12) / scale**4
+
+
+@dataclass
+class Footing:
+    layer: int
+    bottom: float
+    area: float
+    width: float
+    xy: list
+    kind: str
+    peak: dict = field(default_factory=dict)
+    last_seen: int = 0
+    shared: bool = False
+
+    def assess(self, layer, patch, scale, width, xy, brace):
+        if self.last_seen == layer.number:
+            self.shared = True
+        self.last_seen = layer.number
+        length = layer.z - brace
+        if length < RISE_MM - 1e-5 or length < 3 * width:
+            return
+        inertia = section(patch, scale)
+        flex = length**3 / (3 * inertia)
+        if flex <= self.peak.get("flex_index", 0):
+            return
+        self.peak = {
+            "layer": layer.number,
+            "xy_mm": xy,
+            "foundation": self.kind,
+            "base_layer": self.layer,
+            "base_mm2": self.area,
+            "base_xy_mm": self.xy,
+            "base_width_mm": round(self.width, 3),
+            "offset_mm": round(math.dist(self.xy, xy), 3),
+            "unbraced_mm": round(length, 3),
+            "width_mm": round(width, 3),
+            "weak_I_mm4": round(inertia, 6),
+            "flex_index": round(flex, 3),
+            "buckling_index": round(length**2 / inertia, 3),
+            "rise_over_base_width": round((layer.z - self.bottom) / self.width, 3),
+        }
+
+
 class SupportCheck:
     """Follow overlapping narrow support footprints up the build, including interfaces."""
 
@@ -386,6 +468,8 @@ class SupportCheck:
         self.scale = scale
         self.previous = None
         self.z = None
+        self.feet = {}
+        self.foundations = []
         self.runs = {}
         self.events = {}
 
@@ -394,6 +478,7 @@ class SupportCheck:
         continuing = self.previous is not None and abs(bottom - self.z) < 0.002
         num, labels, stats, centers = cv2.connectedComponentsWithStats(support.pixels)
         runs = {}
+        feet = {}
         for i in range(1, num):
             patch, pixels = support.component(labels, stats, i)
             area = round(pixels / self.scale**2, 4)
@@ -404,19 +489,34 @@ class SupportCheck:
             )
             sides = cv2.minAreaRect(np.concatenate(contours))[1]
             width = (min(sides) + 1) / self.scale
-            if width > NARROW_MM:
-                continue
+            parent_ids = ()
             parents = []
             junction = False
             if continuing:
                 under = patch.sample(self.previous)
-                parent_ids = set(np.unique(under)) - {0}
+                counts = np.bincount(under)
+                if counts.size:
+                    counts[0] = 0
+                parent_ids = np.flatnonzero(counts)
                 junction = len(parent_ids) > 1
-                parents = [self.runs[j] for j in sorted(parent_ids) if j in self.runs]
+                parents = [self.runs[j] for j in parent_ids if j in self.runs]
             xy = [
                 round(float(v) / self.scale, 3)
                 for v in centers[i] + (support.x, support.y)
             ]
+            if len(parent_ids):
+                foot, brace = self.feet[counts.argmax()]
+                if junction:
+                    brace = bottom
+            else:
+                kind = "bed" if abs(bottom) < 0.002 else "elevated"
+                foot = Footing(layer.number, bottom, area, width, xy, kind)
+                self.foundations.append(foot)
+                brace = bottom
+            feet[i] = foot, brace
+            foot.assess(layer, patch, self.scale, width, xy, brace)
+            if width > NARROW_MM:
+                continue
             if parents:
                 parent = min(
                     parents,
@@ -496,6 +596,7 @@ class SupportCheck:
                     rise_to_width=round(rise / run["min_width_mm"], 2),
                 )
         self.previous = Patch(support.x, support.y, labels)
+        self.feet = feet
         self.runs = runs
         self.z = layer.z
         return num - 1
@@ -888,6 +989,205 @@ def balance(bodies):
     ]
 
 
+def stroke_profile(paths, below, scale):
+    """Sample a continuous stroke in deposition order at raster pitch."""
+    points = np.asarray(
+        [paths[0][0][0]] + [p for path, _, _ in paths for p in path[1:]]
+    )
+    delta = np.diff(points, axis=0)
+    dist = np.hypot(*delta.T).cumsum()
+    total = dist[-1]
+    count = max(1, math.ceil(total * scale))
+    step = total / count
+    d = (np.arange(count) + 0.5) * step
+    knots = np.r_[0, dist]
+    x, y = (np.rint(np.interp(d, knots, c) * scale).astype(int) for c in points.T)
+    backed = np.zeros(count, bool)
+    for p in below:
+        h, w = p.pixels.shape
+        inside = (x >= p.x) & (x < p.x + w) & (y >= p.y) & (y < p.y + h)
+        backed[inside] |= p.pixels[y[inside] - p.y, x[inside] - p.x] != 0
+    free = np.flatnonzero(~backed)
+    lead = backed.argmax() if backed.any() else count
+    left = free[0] if free.size else count
+    right = count - free[-1] - 1 if free.size else count
+    edges = np.flatnonzero(np.diff(~backed, prepend=False, append=False))
+    longest = max(edges[1::2] - edges[::2], default=0)
+    turn = 0
+    if len(delta) > 1:
+        angles = np.unwrap(np.arctan2(delta[:, 1], delta[:, 0]))
+        turn = float(np.abs(np.diff(angles)).max())
+    return {
+        "xy_mm": points[0].tolist(),
+        "lead_mm": round(float(lead * step), 3),
+        "start_anchor_mm": round(float(left * step), 3),
+        "end_anchor_mm": round(float(right * step), 3),
+        "free_mm": round(float(longest * step), 3),
+        "backed_pct": round(float(backed.mean() * 100), 1),
+        "turn_deg": round(math.degrees(turn), 1),
+        "probe_mm": [int(x[left]) / scale, int(y[left]) / scale]
+        if free.size
+        else points[0].tolist(),
+    }
+
+
+def later_crossing(travel, end, point, z, width, clock):
+    """Closest later pass to the first unbacked point on this stroke."""
+    if not travel.size:
+        return {}
+    moves = travel[travel[:, 6] >= end]
+    a = moves[:, :2]
+    delta = moves[:, 2:4] - a
+    length = np.hypot(*delta.T)
+    t = ((point - a) * delta).sum(axis=1) / length**2
+    hit = (
+        (t * length >= 0.5)
+        & ((1 - t) * length >= 0.5)
+        & (np.hypot(*(a + delta * t[:, None] - point).T) <= width / 2)
+    )
+    if not hit.any():
+        return {}
+    gap = moves[:, 4] + t * (moves[:, 5] - moves[:, 4]) - z
+    i = np.where(hit, gap, np.inf).argmin()
+    return {
+        "passes": int(hit.sum()),
+        "gap_mm": round(float(gap[i]), 4),
+        "pass_delay_s": round(
+            float(moves[i, 7] + t[i] * (moves[i, 8] - moves[i, 7]) - clock), 3
+        )
+        if clock is not None
+        else None,
+    }
+
+
+def interface_angle(path, supports, scale):
+    """Estimate the local interface direction within 1 mm of the stroke origin."""
+    x, y = path[0]
+    dx, dy = path[1][0] - x, path[1][1] - y
+    for p in reversed(supports):
+        if p.pixels.dtype != np.uint8:  # model component IDs can also equal 2
+            continue
+        u, v = round(x * scale) - p.x, round(y * scale) - p.y
+        if not (0 <= v < p.pixels.shape[0] and 0 <= u < p.pixels.shape[1]):
+            continue
+        mask = (
+            p.pixels[
+                max(0, v - scale) : v + scale + 1, max(0, u - scale) : u + scale + 1
+            ]
+            == 2
+        )
+        m = cv2.moments(mask.view(np.uint8), binaryImage=True)
+        a, b = m["mu20"] - m["mu02"], 2 * m["mu11"]
+        if math.hypot(a, b) > 0.5 * (m["mu20"] + m["mu02"]):
+            angle = math.atan2(dy, dx) - math.atan2(b, a) / 2
+            return round(math.degrees(math.acos(abs(math.cos(angle)))), 1)
+    return None
+
+
+def inspect_strokes(layer, model, below, scale, starts, isolated, visits, out):
+    travel = np.asarray(layer.travel)
+    for j, (i, role, clock, speed, temp, fan) in enumerate(layer.strokes):
+        end = (
+            layer.strokes[j + 1][0] if j + 1 < len(layer.strokes) else len(layer.model)
+        )
+        path, width, _ = layer.model[i]
+        x, y = path[0]
+        label = model.pixels[round(y * scale) - model.y, round(x * scale) - model.x]
+        sid = starts.pop(label, None)
+        cell = round(x), round(y)
+        old = visits.get(cell)
+        visits[cell] = clock
+        if (
+            sid is None
+            and label not in isolated
+            and role not in ("Bridge", "Internal bridge", "Overhang wall")
+        ):
+            continue
+        row = stroke_profile(layer.model[i:end], below, scale)
+        row.update(
+            layer=layer.number,
+            role=role,
+            fan_command=fan,
+            nozzle_c=temp,
+            speed_mm_s=round(speed, 2) if speed else None,
+            flow_mm3_s=round(speed * width * layer.height, 3) if speed else None,
+            revisit_s=round(clock - old, 3)
+            if clock is not None and old is not None
+            else None,
+        )
+        if row["free_mm"]:
+            row.update(
+                later_crossing(travel, end, row["probe_mm"], layer.z, width, clock)
+            )
+        if sid is not None:
+            out["first_strokes"].append(
+                dict(
+                    row,
+                    start_index=sid,
+                    interface_angle_deg=interface_angle(path, below, scale),
+                )
+            )
+        if role in ("Bridge", "Internal bridge") and row["free_mm"] > out["bridge"].get(
+            "free_mm", 0
+        ):
+            out["bridge"] = row
+        if row["revisit_s"] is not None and row["revisit_s"] < out["thermal"].get(
+            "revisit_s", math.inf
+        ):
+            out["thermal"] = row
+        if role == "Overhang wall" and row["free_mm"] >= width:
+            score = (
+                row.get("gap_mm", math.inf) <= 0.05,
+                row["turn_deg"] >= 30,
+                row["free_mm"],
+            )
+            if score > tuple(out["curl"].get("rank", ())):
+                out["curl"] = dict(row, rank=list(score))
+
+
+def predict(info):
+    """Outcome-independent screens. Only high counts as predicted interruption."""
+    e = info["engineering"]
+    high = []
+    watch = []
+    if info["slender_supports"]:
+        high.append("slender_support")
+    if any(t["rise_over_base_width"] >= 3 for t in e["towers"]):
+        high.append("narrow_foundation")
+    elif e["towers"]:
+        watch.append("flexible_section")
+    if any(
+        b.get("margin_mm", 0) < 0 and b["centroid_mm"][2] >= RISE_MM
+        for b in info["balance"]
+    ):
+        high.append("outside_footing")
+    if any(
+        s.get("isolated_layers", 0) >= info["long_layers"]
+        and s["first_mm2"] <= info["small_mm2"]
+        for s in info["starts"]
+    ):
+        high.append("isolated_tip")
+    elif any(s["lead_mm"] > 0 for s in e["first_strokes"]):
+        watch.append("unbacked_start")
+    bridge = e["bridge"]
+    if bridge and not (bridge["start_anchor_mm"] and bridge["end_anchor_mm"]):
+        watch.append("bridge_end")
+    curl = e["curl"]
+    if curl:
+        if curl["turn_deg"] >= 30 and curl.get("gap_mm", math.inf) <= 0.05:
+            high.append("curl_crossing")
+        else:
+            watch.append("overhang")
+    if e["thermal"].get("revisit_s", math.inf) < 2:
+        watch.append("short_revisit")
+    return {
+        "risk": "high" if high else "review" if watch else "low",
+        "high": high,
+        "watch": watch,
+        "removal_review": bool(info["removal_checks"]),
+    }
+
+
 def history_matches(report, path):
     """Only compare the selected dimensions of a recorded case at the same resolution."""
     metrics = {
@@ -898,10 +1198,18 @@ def history_matches(report, path):
             (s.get("isolated_layers", 0) for s in report["starts"]), default=0
         ),
         "removal_count": len(report["removal_checks"]),
+        "tower_flex": max(
+            (t["flex_index"] for t in report["engineering"]["towers"]), default=0
+        ),
+        "free_lead_mm": max(
+            (t["lead_mm"] for t in report["engineering"]["first_strokes"]), default=0
+        ),
+        "outside_mm": max([0] + [-b.get("margin_mm", 0) for b in report["balance"]]),
     }
     cases = json.loads(path.read_text())
     if not isinstance(cases, list):
         raise ValueError("Expected a history list")  # noqa: TRY004
+    seen = set()
     for case in cases:
         try:
             values = case["metrics"]
@@ -909,7 +1217,11 @@ def history_matches(report, path):
                 k in metrics and math.isfinite(v) and v >= 0 for k, v in values.items()
             ):
                 raise ValueError("Invalid history measurements")
-            exact = case["sha256"] == report["sha256"]
+            digest = case["sha256"]
+            if not re.fullmatch("[a-f0-9]{64}", digest) or digest in seen:
+                raise ValueError("Invalid or duplicate history digest")
+            seen.add(digest)
+            exact = digest == report["sha256"]
             same = (
                 case["material"] == report["profile"].get("filament_type")
                 and case["scale"] == report["pixels_per_mm"]
@@ -919,6 +1231,11 @@ def history_matches(report, path):
                 "outcome": case["outcome"],
                 "exact_replay": exact,
             }
+            if "observation" in case:
+                obs = case["observation"]
+                if obs.get("completion") not in ("finished", "interrupted", "unknown"):
+                    raise ValueError("Invalid historical completion")
+                item["observation"] = obs
             if exact or (
                 same
                 and all(
@@ -946,6 +1263,13 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
     }
     bodies = {}
     info["travel_crossings"] = {}
+    engineering = info["engineering"] = {
+        "first_strokes": [],
+        "bridge": {},
+        "curl": {},
+        "thermal": {},
+    }
+    visits = {}
     starts = info["starts"]
     removal = RemovalCheck(scale)
     stability = SupportCheck(scale)
@@ -1000,10 +1324,10 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         current = None
         if layer.model:
             current = raster(layer.model, scale)
+            below = [p for _, z, p in history if -0.001 <= bottom - z <= 0.4]
+            if prev and abs(bottom - prev_z) < 0.002:
+                below.append(prev)
             if layer.bridges or span_layer == n:
-                below = [p for _, z, p in history if -0.001 <= bottom - z <= 0.4]
-                if prev and abs(bottom - prev_z) < 0.002:
-                    below.append(prev)
                 if span_layer == n:
                     span, end = bridge_span((m[0] for m in layer.model), below, scale)
                     info.update(
@@ -1021,6 +1345,7 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
                 info["base_model_mm2"] = round(
                     int(stats[1:, cv2.CC_STAT_AREA].sum()) / scale**2, 2
                 )
+            new_starts = {}
             roots = {}
             for i in range(1, num):
                 patch, area = current.component(labels, stats, i)
@@ -1049,6 +1374,8 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
                     # A hollow component can share its centroid with another island.
                     if not starts[sid]["bed"] and labels[round(cy), round(cx)] != i:
                         starts[sid]["seed_xy_mm"] = patch.interior(scale)
+                    if not starts[sid]["bed"]:
+                        new_starts[i] = sid
                     roots[i] = {sid}
                     bodies[sid] = Body(sid, patch, starts[sid]["bed"], scale)
                     ids = roots[i]
@@ -1079,6 +1406,14 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
             if span_layer == n:
                 info["layer_balance"] = balance(bodies)
             prev = Patch(current.x, current.y, labels)
+            isolated = {
+                i
+                for i, ids in roots.items()
+                if all(not starts[j]["bed"] and not starts[j]["join"] for j in ids)
+            }
+            inspect_strokes(
+                layer, prev, below, scale, new_starts, isolated, visits, engineering
+            )
             prev_roots = roots
             prev_z = layer.z
         removal.update(layer, current, support)
@@ -1121,6 +1456,11 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
             (s["backing"] or {}).get("overlap_pct", 0) for s in starts if not s["bed"]
         )
     info["interface_gaps"] = list(interface_gaps(info))
+    engineering["towers"] = sorted(
+        (dict(f.peak, shared_origin=f.shared) for f in stability.foundations if f.peak),
+        key=lambda r: -r["flex_index"],
+    )
+    info["prediction"] = predict(info)
     rank_findings(info)
     info["access_counts"] = dict(Counter(e["access"] for e in removal.events))
     return info
@@ -1325,7 +1665,16 @@ def main(argv=None):
     try:
         report = scan(args.file, args.plate, args)
         if args.history:
-            report["history_matches"] = list(history_matches(report, args.history))
+            matches = list(history_matches(report, args.history))
+            report["history_matches"] = matches
+            # Only observations from distinct other jobs can inform calibration.
+            report["similar_outcomes"] = dict(
+                Counter(
+                    m["observation"].get("completion", "unknown")
+                    for m in matches
+                    if not m["exact_replay"] and "observation" in m
+                )
+            )
         if args.compare:
             plate = args.compare_plate
             if plate is None and args.compare.suffix.lower() != ".gcode":

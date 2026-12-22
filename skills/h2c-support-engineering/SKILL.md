@@ -29,9 +29,18 @@ Exit 1 means incomplete analysis. Inspect the dialect or plate selection. Compar
 `member`, `sha256`, layer count, printer, nozzle and filament with the job.
 Do not infer a physical spool or nozzle assignment from the profile alone.
 
+## Review the v2.4 prediction
+
+Read `prediction.high` and `prediction.watch` even on exit 0. Match each
+reason to a layer and XY using `engineering`, `starts` and `balance`.
+Use the [engineering guide](references/design.md#interpret-the-v24-prediction)
+for the tower, stroke, curl, thermal and foundation checks. These screens
+are advisory. State the leading vulnerability and one controlled reslice.
+Report removal and completion separately. Withhold history for evaluation.
+
 ## Check stability even with zero flags
 
-Use these v2.3.1 measurements as prompts for inspection. They leave the exit
+Use these measurements as prompts for inspection. They leave the exit
 code unchanged. Run `--span-layer N` on the last known upright model layer
 to see `layer_balance` and `layer_crossings` there. Compare aligned revisions.
 
@@ -65,11 +74,17 @@ Optionally pass `--history cases.json` with a private list of objects containing
 `source`, `outcome`, plate G-code `sha256`, `material` (exact filament_type),
 `scale` (pixels/mm) and a nonempty `metrics` object. Select numeric keys from
 `layers`, `base_model_mm2`, `max_narrow_rise_mm`, `isolation` (longest in
-layers) and `removal_count`. Include dimensions that distinguish the failure.
+layers), `removal_count`, peak `tower_flex`, longest `free_lead_mm` and maximum final
+`outside_mm`. Include dimensions that distinguish the failure.
 `history_matches` separates exact replays from same-material, same-scale
 comparisons within 10% of the larger value on every selected metric. This
 is a search heuristic. Check geometry and settings before drawing conclusions.
-Keep the output private. The cache excludes case records.
+An optional `observation` object has `completion` set to `finished`,
+`interrupted` or `unknown`. Record material condition, defect interval,
+intervention, removal and fit when known. `similar_outcomes` counts matched
+observations excluding exact replays. Use unique lowercase digests.
+History cannot change the prediction. Keep the output private. The cache
+excludes case records.
 
 ## Choose the relevant guide
 

@@ -130,6 +130,91 @@ class TestPaths(unittest.TestCase):
             self.assertEqual(row["moves"], 1)
             self.assertEqual(row["min_gap_mm"], 0.4)
 
+    def test_wide_tower_foundation_and_weak_axis(self):
+        def square(size):
+            return (
+                line(10, 10 + size, "Support")
+                + f"G1 Y{10 + size} E.1\nG1 X10 E.1\nG1 Y10 E.1\n"
+            )
+
+        def tower(base):
+            return scan(
+                plate(
+                    *(
+                        layer(i / 5, 0.2, line(1, 4) + square(base if i == 1 else 5))
+                        for i in range(1, 101)
+                    )
+                )
+            )
+
+        narrow, broad = tower(5), tower(12)
+        self.assertFalse(narrow["slender_supports"])
+        self.assertIn("narrow_foundation", narrow["prediction"]["high"])
+        self.assertNotIn("narrow_foundation", broad["prediction"]["high"])
+        a, b = (r["engineering"]["towers"][0] for r in (narrow, broad))
+        self.assertGreater(b["base_mm2"], a["base_mm2"])
+        self.assertGreater(a["weak_I_mm4"], 0)
+        self.assertEqual(a["flex_index"], b["flex_index"])
+        self.assertAlmostEqual(a["flex_index"], 20**3 / (3 * a["weak_I_mm4"]), places=2)
+
+    def test_bridge_direction_and_anchors(self):
+        base = layer(0.2, 0.2, line(1, 3) + line(9, 11))
+        for x, y, anchors in (
+            (1, 11, (True, True)),
+            (1, 7, (True, False)),
+            (7, 1, (False, True)),
+        ):
+            report = scan(plate(base, layer(0.4, 0.2, line(x, y, "Bridge"))))
+            row = report["engineering"]["bridge"]
+            self.assertEqual(
+                (row["start_anchor_mm"] > 0, row["end_anchor_mm"] > 0), anchors
+            )
+            self.assertEqual(row["lead_mm"] == 0, anchors[0])
+            self.assertEqual(
+                "bridge_end" in report["prediction"]["watch"], not all(anchors)
+            )
+
+    def test_first_stroke_and_interface_direction(self):
+        base = layer(0.2, 0.2, line(1, 3) + line(6, 10, "Support interface"))
+        for move, angle in (("G1 X10 E.1", 0), ("G1 Y13 E.1", 90)):
+            data = plate(
+                base,
+                layer(0.4, 0.2, "; FEATURE: Outer wall\nG1 X8 Y10\n" + move + "\n"),
+            )
+            (row,) = scan(data)["engineering"]["first_strokes"]
+            self.assertEqual(row["interface_angle_deg"], angle)
+            self.assertEqual(row["lead_mm"], 0)
+            self.assertIsNone(row["speed_mm_s"])
+
+    def test_curl_uses_only_later_travel_and_local_commands(self):
+        base = layer(0.2, 0.2, "G1 F600\n" + line(1, 2, y=10.4))
+        corner = (
+            "M104 S210\nM106 P1 S128\nG1 Z.4\nG1 X1 Y8\nG1 Y12\n"
+            + line(1, 3, "Overhang wall")
+            + "G1 Y13 E.1\n"
+        )
+        for after, high in (
+            ("", False),
+            ("G0 X1 Y12\nG0 Y8\n", True),
+            ("G1 Z.8\nG0 X1 Y12\nG0 Y8\n", False),
+        ):
+            r = scan(plate(base, layer(0.4, 0.2, corner + after)))
+            row = r["engineering"]["curl"]
+            self.assertEqual(row["turn_deg"], 90)
+            self.assertEqual(row["nozzle_c"], 210)
+            self.assertEqual(row["fan_command"], 128)
+            self.assertEqual(row["flow_mm3_s"], 0.8)
+            self.assertGreater(row["revisit_s"], 0)
+            self.assertEqual("curl_crossing" in r["prediction"]["high"], high)
+
+    def test_shared_origin_and_unknown_interface(self):
+        fork = line(10, 12, "Support") + line(16, 18, "Support")
+        base = layer(0.2, 0.2, line(1, 3) + line(5, 7) + line(10, 18, "Support"))
+        layers = [layer(i / 5, 0.2, fork + line(7.6, 8)) for i in range(2, 101)]
+        e = scan(plate(base, *layers))["engineering"]
+        self.assertTrue(e["towers"][0]["shared_origin"])
+        self.assertIsNone(e["first_strokes"][0]["interface_angle_deg"])
+
     def test_support_drift(self):
         data = plate(
             *(
@@ -162,6 +247,7 @@ class TestPaths(unittest.TestCase):
                 "metrics": {"layers": 1},
                 "source": "sample",
                 "outcome": "private observation",
+                "observation": {"completion": "interrupted"},
             }
             history.write_text(json.dumps([case]))
             with redirect_stdout(io.StringIO()) as output:
@@ -169,6 +255,8 @@ class TestPaths(unittest.TestCase):
             report = json.loads(output.getvalue())
             self.assertTrue(report["cache_hit"])
             self.assertTrue(report["history_matches"][0]["exact_replay"])
+            self.assertEqual(report["similar_outcomes"], {})
+            self.assertEqual(report["prediction"], scan(job.read_bytes())["prediction"])
             self.assertNotIn(
                 "private observation", next((root / "cache").iterdir()).read_text()
             )
@@ -177,6 +265,9 @@ class TestPaths(unittest.TestCase):
             self.assertFalse(next(history_matches(report, history))["exact_replay"])
             report["layers"] = 2
             self.assertFalse(list(history_matches(report, history)))
+            history.write_text(json.dumps([case, case]))
+            with self.assertRaises(ValueError):
+                list(history_matches(report, history))
 
     def test_preprint_exit_code_preserves_report(self):
         with tempfile.TemporaryDirectory() as temp:
