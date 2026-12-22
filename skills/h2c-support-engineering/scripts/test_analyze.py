@@ -8,7 +8,16 @@ import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from analyze import analyze, compare, history_matches, main, open_plate, preview
+from analyze import (
+    analyze,
+    compare,
+    history_matches,
+    main,
+    narrow_foundation,
+    open_plate,
+    predict,
+    preview,
+)
 
 
 def line(x, end, role="Outer wall", y=10):
@@ -156,6 +165,62 @@ class TestPaths(unittest.TestCase):
         self.assertGreater(a["weak_I_mm4"], 0)
         self.assertEqual(a["flex_index"], b["flex_index"])
         self.assertAlmostEqual(a["flex_index"], 20**3 / (3 * a["weak_I_mm4"]), places=2)
+
+    def test_early_neck_cannot_hide_later_foundation_risk(self):
+        def support(i):
+            if i == 105:
+                return line(10, 15, "Support")
+            edge = 20 if i == 1 else 15
+            return (
+                line(10, edge, "Support") + f"G1 Y{edge} E.1\nG1 X10 E.1\nG1 Y10 E.1\n"
+            )
+
+        r = scan(
+            plate(*(layer(i / 5, 0.2, line(1, 4) + support(i)) for i in range(1, 181)))
+        )
+        (tower,) = r["engineering"]["towers"]
+        self.assertEqual((tower["layer"], tower["max_rise_layer"]), (105, 180))
+        self.assertLess(tower["rise_over_base_width"], 3)
+        self.assertGreater(tower["max_rise_over_base_width"], 3)
+        self.assertNotIn("narrow_foundation", r["prediction_v24"]["high"])
+        self.assertIn("narrow_foundation", r["prediction"]["high"])
+
+    def test_only_broad_elevated_walls_get_foundation_discount(self):
+        tower = {
+            "base_width_mm": 4,
+            "base_mm2": 64,
+            "foundation": "elevated",
+            "max_rise_over_base_width": 3,
+        }
+        self.assertFalse(narrow_foundation(tower))
+        for change in (
+            {"foundation": "bed"},
+            {"base_width_mm": 3.99},
+            {"base_mm2": 63.99},
+        ):
+            self.assertTrue(narrow_foundation(tower | change))
+
+    def test_exposure_threshold_preserves_review(self):
+        r = scan(plate(layer(0.2, 0.2, line(1, 3))))
+        (body,) = r["balance"]
+        body.update(margin_mm=-3, centroid_mm=[1, 2, 20])
+        for exposure, level in ((1.4999, "watch"), (1.5, "high")):
+            body["footing_exposure"] = exposure
+            self.assertIn("outside_footing", predict(r)[level])
+            self.assertIn("outside_footing", predict(r, legacy=True)["high"])
+
+    def test_curl_crossing_needs_a_nearby_unbacked_turn(self):
+        base = layer(0.2, 0.2, line(1, 3, y=1))
+        path = "G1 Z.4\n" + line(1, 51, "Overhang wall") + "G1 Y15 E.1\n"
+        for x, local in ((1, False), (50, True)):
+            r = scan(plate(base, layer(0.4, 0.2, path + f"G0 X{x} Y12\nG0 Y8\n")))
+            self.assertEqual("curl_crossing" in r["prediction_v24"]["high"], not local)
+            self.assertEqual("curl_crossing" in r["prediction"]["high"], local)
+            self.assertEqual("overhang" in r["prediction"]["watch"], not local)
+            if local:
+                self.assertAlmostEqual(
+                    r["engineering"]["local_curl"]["probe_mm"][0], x, delta=0.21
+                )
 
     def test_bridge_direction_and_anchors(self):
         base = layer(0.2, 0.2, line(1, 3) + line(9, 11))

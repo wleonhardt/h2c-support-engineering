@@ -22,16 +22,19 @@ until corroborated.
 
 ## Interpret the v2.4 prediction
 
-Read `prediction` before consulting outcomes. A high interruption screen
-fires for any existing slender run, a tower whose total rise reaches three
-base widths, a projected center outside the model footing at final centroid
-height of 20 mm or more, a small long-isolated start, or a curl crossing as
-defined below. Other prompts are listed under `watch`. Check removal separately
-whenever a slot was detected. These are provisional inspection thresholds.
-A low screen cannot clear a plate. The original review and exit codes still apply.
+Use `prediction` for v2.4.1 and `prediction_v24` for comparison. Both
+escalate any existing slender run or small long-isolated start. The rules
+below describe the other high triggers. Review `watch` even when no trigger
+fires. Check removal separately whenever a slot was detected. These are
+provisional inspection thresholds. A low screen cannot clear a plate.
+The original review and exit codes still apply.
 
-Use `engineering` to locate each concern in Preview.
-
+- **Balance.** At a final centroid height of at least 20 mm, v2.4 escalates
+  any negative model-only margin. In v2.4.1 divide the distance outside
+  by the square root of the model contact area, per connected body. Escalate
+  at `footing_exposure` of 1.5 or more. Smaller excursions prompt review.
+  Check the real contact arrangement, adhesion and support grid. This ratio
+  cannot establish physical stability.
 - **Towers.** Follow the largest overlapping parent through contiguous support
   sections. A merge resets the estimated unbraced length. A shared origin
   means multiple descendants occupied one layer, which can include a late fork.
@@ -39,6 +42,12 @@ Use `engineering` to locate each concern in Preview.
   origin require different inspections. Trace the latter to the underlying
   part. Compare connected base area, short width, offset and the neck below
   the interface. A bounding box can span empty space.
+  In `engineering.towers`, inspect `max_rise_layer` separately from the peak
+  flexibility layer. Escalate when `max_rise_over_base_width` reaches 3
+  across qualifying sections. The old rule checked only the peak flexibility
+  section. Keep an elevated wall under review instead if its base is at least
+  4 mm wide and its deposited area is at least four times its squared width.
+  The exception never suppresses an independent slender-run warning.
 - **Flexibility.** Above 20 mm unbraced and three section widths, compare
   the weakest principal area moment I of occupied pixels. For each origin
   keep the section with greatest L³/(3I), using the local section as a uniform
@@ -53,13 +62,15 @@ Use `engineering` to locate each concern in Preview.
   support within 0.4 mm. A stroke may begin on backing but end in air.
   Near the start, an interface angle near zero suggests parallel paths,
   near 90 degrees suggests crossing paths. A missing direction is inconclusive.
-- **Curl and travel.** Inspect the leading candidate among overhang wall
-  strokes with a free run of at least one line width. Prioritize later straight
-  travel within half a line width of the first free sample, trimming 0.5 mm
-  at each travel end. A commanded gap at most 0.05 mm there plus a turn of
-  at least 30 degrees anywhere on that stroke triggers the high screen.
-  Check the actual corner and crossing together. A long stroke can put them
-  far apart. The screen cannot measure curling or verify a collision.
+- **Curl and travel.** `engineering.curl` preserves the v2.4 combination
+  of a turn anywhere on the overhang stroke with a crossing at the first
+  free sample. In v2.4.1 inspect `engineering.local_curl` for the lowest
+  later travel gap near a turn of at least 30 degrees. Only samples within
+  2 mm along the same unbacked run qualify. The run must span at least
+  one line width. Check straight travel within half a line width of a
+  sample, excluding 0.5 mm at each travel end. A commanded gap at or
+  below 0.05 mm triggers high risk. Inspect other overhangs separately.
+  Neither screen can measure curling or verify a collision.
 - **Cooling.** The shortest available revisit between model stroke starts in
   the same rounded 1 mm XY cell is tracked for elevated, isolated, bridge
   and overhang paths. Under 2 s prompts inspection. Time uses commanded XY

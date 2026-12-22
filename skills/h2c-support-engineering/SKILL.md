@@ -29,7 +29,11 @@ Exit 1 means incomplete analysis. Inspect the dialect or plate selection. Compar
 `member`, `sha256`, layer count, printer, nozzle and filament with the job.
 Do not infer a physical spool or nozzle assignment from the profile alone.
 
-## Review the v2.4 prediction
+## Review the v2.4.1 prediction
+
+Compare `prediction` with `prediction_v24` from the same scan. A downgrade
+still warrants inspection. Keep both predictions with the plate digest for
+prospective testing.
 
 Read `prediction.high` and `prediction.watch` even on exit 0. Match each
 reason to a layer and XY using `engineering`, `starts` and `balance`.

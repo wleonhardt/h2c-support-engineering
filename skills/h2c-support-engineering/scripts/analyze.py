@@ -219,27 +219,7 @@ def layers(stream, info, stop_after=None):
             continue
         code = line.partition(";")[0].strip()
         cmd = code.partition(" ")[0]
-        if cmd.startswith("T") and cmd[1:].isdigit():
-            temperature = None
-        elif cmd in ("M104", "M109", "M106", "M107"):
-            settings = dict(WORD.findall(code))
-            if cmd in ("M104", "M109"):
-                temperature = float(settings["S"]) if "S" in settings else None
-            elif settings.get("P", "1") == "1":
-                fan = 0 if cmd == "M107" else float(settings.get("S", 255))
-        elif cmd in ("M82", "M83"):
-            relative_e = cmd == "M83"
-        elif cmd in ("G90", "G91"):
-            absolute_xy = cmd == "G90"
-        elif cmd in ("G20", "G18", "G19") or (
-            layer and cmd == "G92" and ("X" in code or "Y" in code)
-        ):
-            raise ValueError(f"Unsupported coordinate mode {cmd}")
-        elif layer and cmd == "G92" and "Z" in code:
-            # The nozzle stays put. Future absolute Z uses the new origin.
-            reset = dict(WORD.findall(code)).get("Z")
-            z_offset = z - float(reset) if z is not None and reset is not None else None
-        elif layer and cmd in ("G0", "G1", "G2", "G3"):
+        if layer and cmd in ("G0", "G1", "G2", "G3"):
             start = x, y
             old_z = z
             if not absolute_xy:
@@ -319,6 +299,26 @@ def layers(stream, info, stop_after=None):
                 raise ValueError(
                     f"Unrecognized deposited feature {role!r} at layer {layer.number}"
                 )
+        elif cmd.startswith("T") and cmd[1:].isdigit():
+            temperature = None
+        elif cmd in ("M104", "M109", "M106", "M107"):
+            settings = dict(WORD.findall(code))
+            if cmd in ("M104", "M109"):
+                temperature = float(settings["S"]) if "S" in settings else None
+            elif settings.get("P", "1") == "1":
+                fan = 0 if cmd == "M107" else float(settings.get("S", 255))
+        elif cmd in ("M82", "M83"):
+            relative_e = cmd == "M83"
+        elif cmd in ("G90", "G91"):
+            absolute_xy = cmd == "G90"
+        elif cmd in ("G20", "G18", "G19") or (
+            layer and cmd == "G92" and ("X" in code or "Y" in code)
+        ):
+            raise ValueError(f"Unsupported coordinate mode {cmd}")
+        elif layer and cmd == "G92" and "Z" in code:
+            # The nozzle stays put. Future absolute Z uses the new origin.
+            reset = dict(WORD.findall(code)).get("Z")
+            z_offset = z - float(reset) if z is not None and reset is not None else None
     if not layer or (expected is not None and layer.number != expected):
         raise ValueError("Missing or incomplete Bambu Studio layer sequence")
     info["feature_height_layers"] = sorted(info.get("feature_height_layers", ()))
@@ -431,6 +431,8 @@ class Footing:
     peak: dict = field(default_factory=dict)
     last_seen: int = 0
     shared: bool = False
+    max_ratio: float = 0
+    max_layer: int = 0
 
     def assess(self, layer, patch, scale, width, xy, brace):
         if self.last_seen == layer.number:
@@ -439,6 +441,10 @@ class Footing:
         length = layer.z - brace
         if length < RISE_MM - 1e-5 or length < 3 * width:
             return
+        # The tallest qualifying section need not be the most flexible.
+        ratio = (layer.z - self.bottom) / self.width
+        if ratio > self.max_ratio:
+            self.max_ratio, self.max_layer = ratio, layer.number
         inertia = section(patch, scale)
         flex = length**3 / (3 * inertia)
         if flex <= self.peak.get("flex_index", 0):
@@ -457,7 +463,7 @@ class Footing:
             "weak_I_mm4": round(inertia, 6),
             "flex_index": round(flex, 3),
             "buckling_index": round(length**2 / inertia, 3),
-            "rise_over_base_width": round((layer.z - self.bottom) / self.width, 3),
+            "rise_over_base_width": round(ratio, 3),
         }
 
 
@@ -719,6 +725,16 @@ class RemovalCheck:
             self.last[pos] = layer.number
 
 
+def free_samples(x, y, patches):
+    """Return unbacked samples and their half-open runs on either sampling grid."""
+    free = np.ones(x.size, bool)
+    for p in patches:
+        h, w = p.pixels.shape
+        inside = (x >= p.x) & (x < p.x + w) & (y >= p.y) & (y < p.y + h)
+        free[inside] &= p.pixels[y[inside] - p.y, x[inside] - p.x] == 0
+    return free, np.flatnonzero(np.diff(free, prepend=False, append=False))
+
+
 def bridge_span(paths, patches, scale):
     """Longest continuous unbacked part of an extrusion centerline."""
     longest = run = 0.0
@@ -735,12 +751,7 @@ def bridge_span(paths, patches, scale):
             x, y = (
                 np.rint((u + t * (v - u)) * scale).astype(int) for u, v in zip(a, b)
             )
-            free = np.ones(count, bool)
-            for p in patches:
-                h, w = p.pixels.shape
-                inside = (x >= p.x) & (x < p.x + w) & (y >= p.y) & (y < p.y + h)
-                free[inside] &= p.pixels[y[inside] - p.y, x[inside] - p.x] == 0
-            edges = np.flatnonzero(np.diff(free, prepend=False, append=False))
+            free, edges = free_samples(x, y, patches)
             if not edges.size:
                 run = 0
                 continue
@@ -930,6 +941,9 @@ class Body:
                 cv2.pointPolygonTest(self.hull, (float(x), float(y)), True), 3
             )
             self.result["margin_mm"] = margin
+            self.result["footing_exposure"] = round(
+                max(0.0, -margin) / math.sqrt(self.result["contact_mm2"]), 4
+            )
             self.result["margin_over_height"] = round(float(margin / z), 4)
             if margin < self.result.get("min_margin_mm", math.inf):
                 self.result.update(min_margin_mm=margin, min_layer=n)
@@ -989,7 +1003,7 @@ def balance(bodies):
     ]
 
 
-def stroke_profile(paths, below, scale):
+def stroke_profile(paths, below, scale, width):
     """Sample a continuous stroke in deposition order at raster pitch."""
     points = np.asarray(
         [paths[0][0][0]] + [p for path, _, _ in paths for p in path[1:]]
@@ -1002,54 +1016,66 @@ def stroke_profile(paths, below, scale):
     d = (np.arange(count) + 0.5) * step
     knots = np.r_[0, dist]
     x, y = (np.rint(np.interp(d, knots, c) * scale).astype(int) for c in points.T)
-    backed = np.zeros(count, bool)
-    for p in below:
-        h, w = p.pixels.shape
-        inside = (x >= p.x) & (x < p.x + w) & (y >= p.y) & (y < p.y + h)
-        backed[inside] |= p.pixels[y[inside] - p.y, x[inside] - p.x] != 0
-    free = np.flatnonzero(~backed)
-    lead = backed.argmax() if backed.any() else count
-    left = free[0] if free.size else count
-    right = count - free[-1] - 1 if free.size else count
-    edges = np.flatnonzero(np.diff(~backed, prepend=False, append=False))
-    longest = max(edges[1::2] - edges[::2], default=0)
-    turn = 0
-    if len(delta) > 1:
-        angles = np.unwrap(np.arctan2(delta[:, 1], delta[:, 0]))
-        turn = float(np.abs(np.diff(angles)).max())
+    free, edges = free_samples(x, y, below)
+    left = edges[0] if edges.size else count
+    right = count - edges[-1] if edges.size else count
+    lead = edges[1] if free[0] else 0
+    spans = edges[1::2] - edges[::2]
+    longest = spans.max(initial=0)
+    turns = np.abs(np.diff(np.unwrap(np.arctan2(delta[:, 1], delta[:, 0]))))
+    turn = float(turns.max(initial=0))
+    local = ()
+    if width and longest * step >= width and turn >= math.radians(30):
+        # Only consider samples on the same free run and within 2 mm along it.
+        near = np.zeros(count, bool)
+        corners = dist[:-1][turns >= math.radians(30)]
+        for a, b in edges.reshape(-1, 2):
+            if (b - a) * step < width:
+                continue
+            for corner in corners[(corners >= a * step) & (corners <= b * step)]:
+                lo, hi = np.searchsorted(d, [corner - 2, corner + 2])
+                near[max(a, lo) : min(b, hi)] = True
+        local = np.column_stack((x[near], y[near])) / scale
     return {
         "xy_mm": points[0].tolist(),
         "lead_mm": round(float(lead * step), 3),
         "start_anchor_mm": round(float(left * step), 3),
         "end_anchor_mm": round(float(right * step), 3),
         "free_mm": round(float(longest * step), 3),
-        "backed_pct": round(float(backed.mean() * 100), 1),
+        "backed_pct": round(float((~free).mean() * 100), 1),
         "turn_deg": round(math.degrees(turn), 1),
         "probe_mm": [int(x[left]) / scale, int(y[left]) / scale]
-        if free.size
+        if edges.size
         else points[0].tolist(),
-    }
+    }, local
 
 
 def later_crossing(travel, end, point, z, width, clock):
-    """Closest later pass to the first unbacked point on this stroke."""
+    """Lowest commanded clearance across one or more sampled points."""
     if not travel.size:
         return {}
     moves = travel[travel[:, 6] >= end]
+    if not moves.size:
+        return {}
     a = moves[:, :2]
     delta = moves[:, 2:4] - a
     length = np.hypot(*delta.T)
-    t = ((point - a) * delta).sum(axis=1) / length**2
+    point = np.atleast_2d(point)[:, None, :]
+    t = ((point - a) * delta).sum(axis=-1) / length**2
+    dx, dy = np.moveaxis(a + delta * t[..., None] - point, -1, 0)
     hit = (
         (t * length >= 0.5)
         & ((1 - t) * length >= 0.5)
-        & (np.hypot(*(a + delta * t[:, None] - point).T) <= width / 2)
+        & (np.hypot(dx, dy) <= width / 2)
     )
     if not hit.any():
         return {}
     gap = moves[:, 4] + t * (moves[:, 5] - moves[:, 4]) - z
-    i = np.where(hit, gap, np.inf).argmin()
+    best = np.where(hit, gap, np.inf).argmin()
+    sample, i = divmod(int(best), len(moves))
+    t, gap, hit = t[sample], gap[sample], hit[sample]
     return {
+        "probe_mm": point[sample, 0].tolist(),
         "passes": int(hit.sum()),
         "gap_mm": round(float(gap[i]), 4),
         "pass_delay_s": round(
@@ -1103,7 +1129,21 @@ def inspect_strokes(layer, model, below, scale, starts, isolated, visits, out):
             and role not in ("Bridge", "Internal bridge", "Overhang wall")
         ):
             continue
-        row = stroke_profile(layer.model[i:end], below, scale)
+        row, local = stroke_profile(
+            layer.model[i:end],
+            below,
+            scale,
+            width if role == "Overhang wall" and travel.size else None,
+        )
+        # Bound temporary arrays even on a long, tightly curved stroke.
+        for pos in range(0, len(local), 64):
+            crossing = later_crossing(
+                travel, end, local[pos : pos + 64], layer.z, width, clock
+            )
+            if crossing.get("gap_mm", math.inf) < out["local_curl"].get(
+                "gap_mm", math.inf
+            ):
+                out["local_curl"] = dict(crossing, layer=layer.number)
         row.update(
             layer=layer.number,
             role=role,
@@ -1145,36 +1185,61 @@ def inspect_strokes(layer, model, below, scale, starts, isolated, visits, out):
                 out["curl"] = dict(row, rank=list(score))
 
 
-def predict(info):
+def narrow_foundation(tower):
+    broad_wall = (
+        tower["foundation"] == "elevated"
+        and tower["base_width_mm"] >= 4
+        and tower["base_mm2"] >= 4 * tower["base_width_mm"] ** 2
+    )
+    return tower["max_rise_over_base_width"] >= 3 and not broad_wall
+
+
+def isolated_tip(info):
+    return any(
+        s.get("isolated_layers", 0) >= info["long_layers"]
+        and s["first_mm2"] <= info["small_mm2"]
+        for s in info["starts"]
+    )
+
+
+def curl_crossing(e, legacy):
+    if legacy:
+        return e["curl"]["turn_deg"] >= 30 and e["curl"].get("gap_mm", math.inf) <= 0.05
+    return e["local_curl"].get("gap_mm", math.inf) <= 0.05
+
+
+def predict(info, legacy=False):
     """Outcome-independent screens. Only high counts as predicted interruption."""
     e = info["engineering"]
     high = []
     watch = []
     if info["slender_supports"]:
         high.append("slender_support")
-    if any(t["rise_over_base_width"] >= 3 for t in e["towers"]):
+    towers = e["towers"]
+    if any(
+        t["rise_over_base_width"] >= 3 if legacy else narrow_foundation(t)
+        for t in towers
+    ):
         high.append("narrow_foundation")
-    elif e["towers"]:
+    elif towers:
         watch.append("flexible_section")
-    if any(
-        b.get("margin_mm", 0) < 0 and b["centroid_mm"][2] >= RISE_MM
+    outside = [
+        b
         for b in info["balance"]
-    ):
-        high.append("outside_footing")
-    if any(
-        s.get("isolated_layers", 0) >= info["long_layers"]
-        and s["first_mm2"] <= info["small_mm2"]
-        for s in info["starts"]
-    ):
+        if b.get("margin_mm", 0) < 0 and b["centroid_mm"][2] >= RISE_MM
+    ]
+    if outside:
+        severe = legacy or any(b["footing_exposure"] >= 1.5 for b in outside)
+        (high if severe else watch).append("outside_footing")
+    if isolated_tip(info):
         high.append("isolated_tip")
     elif any(s["lead_mm"] > 0 for s in e["first_strokes"]):
         watch.append("unbacked_start")
     bridge = e["bridge"]
     if bridge and not (bridge["start_anchor_mm"] and bridge["end_anchor_mm"]):
         watch.append("bridge_end")
-    curl = e["curl"]
-    if curl:
-        if curl["turn_deg"] >= 30 and curl.get("gap_mm", math.inf) <= 0.05:
+    if e["curl"]:
+        if curl_crossing(e, legacy):
             high.append("curl_crossing")
         else:
             watch.append("overhang")
@@ -1267,6 +1332,7 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         "first_strokes": [],
         "bridge": {},
         "curl": {},
+        "local_curl": {},
         "thermal": {},
     }
     visits = {}
@@ -1457,9 +1523,19 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         )
     info["interface_gaps"] = list(interface_gaps(info))
     engineering["towers"] = sorted(
-        (dict(f.peak, shared_origin=f.shared) for f in stability.foundations if f.peak),
+        (
+            dict(
+                f.peak,
+                shared_origin=f.shared,
+                max_rise_over_base_width=round(f.max_ratio, 3),
+                max_rise_layer=f.max_layer,
+            )
+            for f in stability.foundations
+            if f.peak
+        ),
         key=lambda r: -r["flex_index"],
     )
+    info["prediction_v24"] = predict(info, legacy=True)
     info["prediction"] = predict(info)
     rank_findings(info)
     info["access_counts"] = dict(Counter(e["access"] for e in removal.events))
