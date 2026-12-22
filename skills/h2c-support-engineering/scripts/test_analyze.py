@@ -8,7 +8,7 @@ import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from analyze import analyze, compare, main, open_plate
+from analyze import analyze, compare, main, open_plate, preview
 
 
 def line(x, end, role="Outer wall", y=10):
@@ -280,6 +280,69 @@ class TestPaths(unittest.TestCase):
         self.assertEqual(len(diff["changes"]), 2)
         self.assertEqual(sum("new" in c for c in diff["changes"]), 1)
         self.assertFalse(compare(before, before)["changes"])
+
+    def test_damaged_cache_cannot_hide_review(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "job.gcode"
+            path.write_bytes(
+                plate(layer(0.2, 0.2, line(1, 4)), layer(0.4, 0.2, line(7, 8)))
+            )
+
+            def run():
+                with redirect_stdout(io.StringIO()) as output:
+                    code = main([str(path), "--cache", folder, "--fail-on-review"])
+                self.assertEqual(code, 2)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["flagged_layers"], [2])
+                return result["cache_hit"]
+
+            self.assertFalse(run())
+            entry = next(root.glob("*.json"))
+            data = json.loads(entry.read_text())
+            for bad in (
+                "{",
+                "null",
+                json.dumps({**data, "flagged_layers": []}),
+                json.dumps({**data, "starts": []}),
+            ):
+                entry.write_text(bad)
+                self.assertFalse(run())
+                self.assertTrue(run())
+
+    def test_preview_uses_island_interior_and_checks_tail(self):
+        ring = line(7, 13, y=7) + "G1 Y13 E.1\nG1 X7 E.1\nG1 Y7 E.1\n"
+        data = plate(
+            layer(0.2, 0.2, line(1, 3) + line(5, 6, "Brim")),
+            layer(0.4, 0.2, line(1, 3) + ring + line(9.8, 10.2)),
+            layer(0.6, 0.2, line(1, 3)),
+            layer(0.8, 0.2, line(1, 3)),
+        )
+        report = scan(data)
+        with tempfile.TemporaryDirectory() as folder:
+            png = Path(folder) / "view.png"
+            preview(io.BytesIO(data), report, png)
+            item = report["preview"][0]
+            self.assertEqual(item["xy_mm"], [10, 10])
+            self.assertGreater(item["local_area_mm2"], 8)
+            self.assertNotEqual(item["seed_xy_mm"], item["xy_mm"])
+            with self.assertRaisesRegex(ValueError, "Input changed"):
+                preview(io.BytesIO(data + b"; changed tail\n"), report, png)
+
+    def test_closest_revision_pair_precedes_review_order(self):
+        def review(*xs):
+            return {
+                "sha256": "example",
+                "review": [{"kind": "start", "xy_mm": [x, 0], "z_mm": 1} for x in xs],
+            }
+
+        diff = compare(review(0, 1.2), review(0.5, 0))
+        self.assertFalse(diff["no_longer_detected"])
+        (change,) = diff["changes"]
+        self.assertEqual(change["before"]["xy_mm"], [1.2, 0])
+        self.assertEqual(change["after"]["xy_mm"], [0.5, 0])
+        tie = compare(review(0, 1), review(0.5))
+        self.assertEqual(tie["changes"][0]["before"]["xy_mm"], [0, 0])
 
     def test_plate_selection(self):
         with tempfile.TemporaryDirectory() as temp:

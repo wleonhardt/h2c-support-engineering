@@ -46,20 +46,24 @@ where a later feature uses a different height.
   points have straight exits. Every priority still triggers review.
 - `--compare` subtracts the earlier plate from the current one. Use
   `--compare-plate N` if the old archive uses another plate number. Time in
-  seconds and mass in grams are Studio estimates when available. Pairing uses
-  the nearest remaining finding of the same kind within 1 mm XY and 0.25 mm Z.
+  seconds and mass in grams are Studio estimates when available. Pair findings of
+  the same kind within 1 mm XY and 0.25 mm Z. The closest pair by XY
+  distance plus absolute Z difference is matched first. Ties favor identical
+  findings, then review order. Each location can match only once.
   Check placement and orientation first. A moved part or changed sample can
   appear as a new and a missing finding. Verify both in Studio.
 - `--preview` writes a new PNG of up to six distinct priority locations.
   Each panel is 12 mm wide at 40 pixels/mm, with positive Y up. Gray shows
   model, teal support and yellow interface. Red circles mark the sample
   or centroid. Slots show the sampled support layer below the roof.
-  `preview[].local_area_mm2` remeasures a start when its centroid lands
-  inside a complete local component. Confirm ambiguous shapes at full scale.
+  `preview[].local_area_mm2` remeasures a complete start inside the window.
+  If the centroid misses its own component, the scan supplies an interior
+  point in `seed_xy_mm`. Confirm ambiguous shapes at full scale.
 - `--cache` reuses a scan by plate G-code SHA-256, settings, analyzer source
   and library versions. The cache stores JSON including profile metadata.
   Use a trusted local directory. Omit the option for an independent scan.
-  Previews still read the toolpaths.
+  The analyzer checks cached measurements and rebuilds review flags on every
+  hit. Previews parse through the last requested layer and hash the rest.
 
 ## Interpret the measurements
 

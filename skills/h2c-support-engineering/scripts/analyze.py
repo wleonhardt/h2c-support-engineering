@@ -16,6 +16,7 @@ import zipfile
 from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import cv2
@@ -109,7 +110,13 @@ def arc(start, end, words, clockwise):
     return points + [end]
 
 
-def layers(stream, info):
+def finish_hash(stream, digest):
+    for block in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def layers(stream, info, stop_after=None):
     digest = hashlib.sha256()
     layer = None
     x = y = width = role = expected = None
@@ -122,6 +129,10 @@ def layers(stream, info):
             if line == "; CHANGE_LAYER":
                 if layer:
                     yield layer
+                    if layer.number == stop_after:
+                        # Preview has its tiles. Still verify the entire G-code.
+                        info["sha256"] = finish_hash(stream, digest)
+                        return
                 layer = Layer(layer.number + 1 if layer else 1)
             elif layer and line.startswith("; layer num/total_layer_count:"):
                 number, total = map(int, line.split(":")[1].split("/"))
@@ -237,6 +248,21 @@ class Patch:
     y: int
     pixels: np.ndarray
 
+    def component(self, labels, stats, i):
+        x, y, w, h, area = map(int, stats[i])
+        return Patch(self.x + x, self.y + y, labels[y : y + h, x : x + w] == i), area
+
+    @cached_property
+    def expanded(self):
+        return cv2.dilate(self.pixels, None)
+
+    def interior(self, scale):
+        """Pick the pixel farthest from the edge, even for a hollow island."""
+        padded = np.pad(self.pixels.view(np.uint8), 1)
+        distance = cv2.distanceTransform(padded, cv2.DIST_L2, 3)
+        x, y = cv2.minMaxLoc(distance)[3]
+        return [(self.x + x - 1) / scale, (self.y + y - 1) / scale]
+
     def sample(self, other):
         """Return other values under this mask, using global pixel coordinates."""
         dx, dy = other.x - self.x, other.y - self.y
@@ -311,25 +337,21 @@ class SupportCheck:
         num, labels, stats, centers = cv2.connectedComponentsWithStats(support.pixels)
         runs = {}
         for i in range(1, num):
-            x, y, w, h, pixels = map(int, stats[i])
+            patch, pixels = support.component(labels, stats, i)
             area = round(pixels / self.scale**2, 4)
-            mask = labels[y : y + h, x : x + w] == i
             # A rotated box catches thin diagonal runs. Include a pixel for
             # the two outer half pixels omitted by the center-to-center span.
             contours, _ = cv2.findContours(
-                mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                patch.pixels.view(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
             sides = cv2.minAreaRect(np.concatenate(contours))[1]
             width = (min(sides) + 1) / self.scale
             if width > NARROW_MM:
                 continue
             parents = []
-            overlap = 0
-            patch = Patch(support.x + x, support.y + y, mask)
             junction = False
             if continuing:
                 under = patch.sample(self.previous)
-                overlap = np.count_nonzero(under)
                 parent_ids = set(np.unique(under)) - {0}
                 junction = len(parent_ids) > 1
                 parents = [self.runs[j] for j in sorted(parent_ids) if j in self.runs]
@@ -338,6 +360,7 @@ class SupportCheck:
                 # highest descendant per origin instead of repeating alerts.
                 run = min(parents, key=lambda r: r["start"]).copy()
             else:
+                overlap = np.count_nonzero(under) if continuing else 0
                 cx, cy = centers[i]
                 run = {
                     "component": i,
@@ -394,6 +417,7 @@ class SupportCheck:
         self.previous = Patch(support.x, support.y, labels)
         self.runs = runs
         self.z = layer.z
+        return num - 1
 
 
 class RemovalCheck:
@@ -416,7 +440,7 @@ class RemovalCheck:
             return "unknown"
         wall = self.walls[n][1]
         y, x = y - self.offset - wall.y, x - self.offset - wall.x
-        mask = cv2.dilate(wall.pixels, np.ones((3, 3), np.uint8))
+        mask = wall.expanded
         h, w = mask.shape
         if not (0 <= y < h and 0 <= x < w):
             return "accessible"
@@ -427,7 +451,7 @@ class RemovalCheck:
         ):
             return "accessible"
         _, _, _, (left, top, width, height) = cv2.floodFill(
-            mask, None, (int(x), int(y)), 2
+            mask.copy(), None, (int(x), int(y)), 2
         )
         return (
             "restricted"
@@ -481,8 +505,8 @@ class RemovalCheck:
                         "access": access,
                         "probes": len(samples),
                         "support_layers": [
-                            int(first[hit].min()),
-                            int(self.last[pos][hit].max()),
+                            int(first[indices].min()),
+                            int(self.last[tuple(axis[indices] for axis in pos)].max()),
                         ],
                         "min_slot_mm": round(float(gap[closest]), 3),
                         "projected_mm2": round(float(hit.sum()) * self.pitch**2, 3),
@@ -505,9 +529,11 @@ class RemovalCheck:
                         Patch((model.x + dx) // step, (model.y + dy) // step, walls),
                     )
             pos = self.indices(support)
-            mark = (self.floor[pos] > 0) & (self.floor[pos] < layer.z - 0.001)
+            floor = self.floor[pos]
+            mark = (floor > 0) & (floor < layer.z - 0.001)
             pos = tuple(axis[mark] for axis in pos)
-            self.first[pos] = np.where(self.first[pos], self.first[pos], layer.number)
+            first = self.first[pos]
+            self.first[pos] = np.where(first, first, layer.number)
             self.last[pos] = layer.number
 
 
@@ -560,6 +586,7 @@ def findings(report):
                 "xy_mm": s["xy_mm"],
                 "z_mm": s["z_mm"],
                 "flags": s["flags"],
+                **({"seed_xy_mm": s["seed_xy_mm"]} if "seed_xy_mm" in s else {}),
                 "area_mm2": s["first_mm2"],
                 "isolated_layers": s["isolated_layers"],
                 "backing_pct": (s["backing"] or {}).get("overlap_pct", 0),
@@ -594,29 +621,28 @@ def findings(report):
 
 
 def compare(old, new):
-    """Greedy spatial pairing for revisions in the same plate coordinates."""
-    remaining = list(old["review"])
+    """Pair closest candidates first, breaking ties by stable review order."""
+    previous = old["review"]
+    current = new["review"]
+    pairs = []
+    for i, a in enumerate(previous):
+        for j, b in enumerate(current):
+            dz = abs(a["z_mm"] - b["z_mm"])
+            if a["kind"] == b["kind"] and dz <= 0.25:
+                distance = math.dist(a["xy_mm"], b["xy_mm"])
+                if distance <= 1:
+                    pairs.append((distance + dz, a != b, i, j))
+    remaining = dict(enumerate(previous))
+    matched = {}
+    for _, _, i, j in sorted(pairs):
+        if i in remaining and j not in matched:
+            matched[j] = remaining.pop(i)
     changes = []
-    for item in new["review"]:
-        candidates = [
-            a
-            for a in remaining
-            if a["kind"] == item["kind"]
-            and abs(a["z_mm"] - item["z_mm"]) <= 0.25
-            and math.dist(a["xy_mm"], item["xy_mm"]) <= 1
-        ]
-        if not candidates:
+    for j, item in enumerate(current):
+        if j not in matched:
             changes.append({"new": item})
-            continue
-        match = min(
-            candidates,
-            key=lambda a: (
-                math.dist(a["xy_mm"], item["xy_mm"]) + abs(a["z_mm"] - item["z_mm"])
-            ),
-        )
-        remaining.remove(match)
-        if match != item:
-            changes.append({"before": match, "after": item})
+        elif matched[j] != item:
+            changes.append({"before": matched[j], "after": item})
     return {
         "previous_sha256": old["sha256"],
         "delta": {
@@ -635,7 +661,7 @@ def compare(old, new):
             if k in old and k in new
         },
         "changes": changes,
-        "no_longer_detected": remaining,
+        "no_longer_detected": list(remaining.values()),
     }
 
 
@@ -673,14 +699,12 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         support = raster(layer.supports, scale) if layer.supports else None
         if support:
             support_last = n
-            stability.update(layer, support, prev, prev_z)
+            component_count = stability.update(layer, support, prev, prev_z)
         if n == 1:
             info["base_support_mm2"] = (
                 round(np.count_nonzero(support.pixels) / scale**2, 2) if support else 0
             )
-            info["base_support_components"] = (
-                cv2.connectedComponents(support.pixels)[0] - 1 if support else 0
-            )
+            info["base_support_components"] = component_count if support else 0
         current = None
         if layer.model:
             current = raster(layer.model, scale)
@@ -703,10 +727,7 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
             )
             roots = {}
             for i in range(1, num):
-                x, y, w, h, area = map(int, stats[i])
-                patch = Patch(
-                    current.x + x, current.y + y, labels[y : y + h, x : x + w] == i
-                )
+                patch, area = current.component(labels, stats, i)
                 parents = set()
                 if prev and abs(bottom - prev_z) < 0.002:
                     under = patch.sample(prev)
@@ -729,6 +750,9 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
                             "last": n,
                         }
                     )
+                    # A hollow component can share its centroid with another island.
+                    if not starts[sid]["bed"] and labels[round(cy), round(cx)] != i:
+                        starts[sid]["seed_xy_mm"] = patch.interior(scale)
                     roots[i] = {sid}
                 else:
                     ids = set().union(*(prev_roots[j] for j in parents))
@@ -771,6 +795,8 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
             flags.append("long_isolation")
         if s["join"] is None:
             flags.append("no_older_join")
+        if not flags:
+            s.pop("seed_xy_mm", None)
         s["flags"] = flags
     info["elevated_starts"] = sum(not s["bed"] for s in starts)
     info["slender_supports"] = sorted(
@@ -783,6 +809,12 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         info["min_backing_pct"] = min(
             (s["backing"] or {}).get("overlap_pct", 0) for s in starts if not s["bed"]
         )
+    rank_findings(info)
+    info["access_counts"] = dict(Counter(e["access"] for e in removal.events))
+    return info
+
+
+def rank_findings(info):
     info["review"] = sorted(
         findings(info),
         key=lambda item: (
@@ -794,8 +826,10 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         ),
     )
     info["flagged_layers"] = sorted({item["layer"] for item in info["review"]})
-    info["access_counts"] = dict(Counter(e["access"] for e in removal.events))
-    return info
+
+
+def checksum(report):
+    return hashlib.sha256(json.dumps(report, allow_nan=False).encode()).hexdigest()
 
 
 def scan(path, plate, args):
@@ -803,10 +837,7 @@ def scan(path, plate, args):
     settings = (args.scale, args.small, args.long, args.span_layer)
     with open_plate(path, plate) as (stream, name):
         if args.cache:
-            digest = hashlib.sha256()
-            for block in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(block)
-            sha = digest.hexdigest()
+            sha = finish_hash(stream, hashlib.sha256())
             key = hashlib.sha256(
                 Path(__file__).read_bytes()
                 + repr((sha, settings, cv2.__version__, np.__version__)).encode()
@@ -816,13 +847,11 @@ def scan(path, plate, args):
             if entry.is_file():
                 try:
                     cached = json.loads(entry.read_bytes())
-                    if (
-                        cached["sha256"] == sha
-                        and "review" in cached
-                        and "flagged_layers" in cached
-                    ):
+                    stored = cached.pop("checksum")
+                    if cached["sha256"] == sha and stored == checksum(cached):
+                        rank_findings(cached)
                         return dict(cached, member=name, cache_hit=True)
-                except (ValueError, KeyError, TypeError):
+                except (ValueError, KeyError, TypeError, AttributeError):
                     pass
             stream.seek(0)
         report = analyze(stream, *settings)
@@ -830,9 +859,27 @@ def scan(path, plate, args):
             if report["sha256"] != sha:
                 raise ValueError("Input changed during scan")
             with tempfile.NamedTemporaryFile(dir=args.cache, delete=False) as f:
-                f.write(json.dumps(report, allow_nan=False).encode())
+                # Store the measurements once. Rebuild review and exit flags on every hit.
+                data = {
+                    k: v
+                    for k, v in report.items()
+                    if k not in ("flagged_layers", "review")
+                }
+                f.write(json.dumps({**data, "checksum": checksum(data)}).encode())
             Path(f.name).replace(entry)
         return dict(report, member=name, cache_hit=False)
+
+
+def refine_start(item, window):
+    """Measure the original island inside a centroid-centered 40 px/mm window."""
+    sx, sy = item.get("seed_xy_mm", item["xy_mm"])
+    x, y = round(40 * sx) - window.x, round(40 * sy) - window.y
+    mask = window.pixels
+    rows, cols = mask.shape
+    if 0 <= x < cols and 0 <= y < rows and mask[y, x]:
+        area, _, _, (u, v, w, h) = cv2.floodFill(mask.copy(), None, (x, y), 2, flags=8)
+        if u and v and u + w < cols and v + h < rows:
+            item["local_area_mm2"] = round(area / 40**2, 4)
 
 
 def preview(stream, report, destination):
@@ -852,8 +899,8 @@ def preview(stream, report, destination):
         items.append({**item, "view_layer": item.get("sample_layer", item["layer"])})
         tiles.append(np.full((480, 480, 3), (40, 30, 22), np.uint8))
     if items:
-        meta = {"profile": {}}
-        for layer in layers(stream, meta):
+        meta = {"profile": {}, "brim_moves": 0}
+        for layer in layers(stream, meta, max(i["view_layer"] for i in items)):
             for item, tile in zip(items, tiles):
                 if layer.number != item["view_layer"]:
                     continue
@@ -863,18 +910,10 @@ def preview(stream, report, destination):
                     (layer.supports, [(174, 189, 35), (60, 188, 250)]),
                 ):
                     if paths:
-                        mask = raster(paths, 40, (x, y)).pixels[::-1]
-                        if (
-                            paths is layer.model
-                            and item["kind"] == "start"
-                            and mask[239, 240]
-                        ):
-                            # Refine only when the centroid selects a complete local island.
-                            area, _, _, (u, v, w, h) = cv2.floodFill(
-                                mask.copy(), None, (240, 239), 2
-                            )
-                            if u and v and u + w < 480 and v + h < 480:
-                                item["local_area_mm2"] = round(area / 40**2, 4)
+                        window = raster(paths, 40, (x, y))
+                        if paths is layer.model and item["kind"] == "start":
+                            refine_start(item, window)
+                        mask = window.pixels[::-1]
                         for i, color in enumerate(palette, 1):
                             tile[mask == i] = color
                 cv2.circle(tile, (240, 239), 28, (100, 101, 255), 3, cv2.LINE_AA)
