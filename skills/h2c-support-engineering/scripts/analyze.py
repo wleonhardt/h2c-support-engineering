@@ -42,7 +42,36 @@ FIELDS = {
     "nozzle_diameter",
     "curr_bed_type",
     "filament_type",
+    # Capture only relevant Studio header settings. Keep per-tool values
+    # and automatic selectors verbatim, including zero and negative sentinels.
+    "layer_height",
+    "enable_support",
+    "support_on_build_plate_only",
+    "support_threshold_angle",
+    "support_critical_regions_only",
+    "support_remove_small_overhang",
+    "bridge_no_support",
+    "bridge_speed",
+    "independent_support_layer_height",
     "support_top_z_distance",
+    "support_bottom_z_distance",
+    "support_object_xy_distance",
+    "support_interface_top_layers",
+    "support_interface_bottom_layers",
+    "support_interface_spacing",
+    "support_bottom_interface_spacing",
+    "support_interface_pattern",
+    "support_interface_speed",
+    "support_base_pattern_spacing",
+    "support_expansion",
+    "support_filament",
+    "support_interface_filament",
+    "tree_support_branch_angle",
+    "tree_support_branch_diameter",
+    "tree_support_branch_diameter_angle",
+    "tree_support_branch_distance",
+    "tree_support_tip_diameter",
+    "tree_support_wall_count",
     "support_style",
     "support_type",
     "print_sequence",
@@ -643,13 +672,20 @@ def compare(old, new):
             changes.append({"new": item})
         elif matched[j] != item:
             changes.append({"before": matched[j], "after": item})
+    before, after = old.get("profile", {}), new.get("profile", {})
     return {
         "previous_sha256": old["sha256"],
+        "profile_changes": {
+            key: {"before": before.get(key), "after": after.get(key)}
+            for key in sorted(before.keys() | after.keys())
+            if before.get(key) != after.get(key)
+        },
         "delta": {
             k: round(new[k] - old[k], 4)
             for k in (
                 "grams",
                 "seconds",
+                "base_model_mm2",
                 "base_support_mm2",
                 "base_support_components",
                 "elevated_starts",
@@ -665,6 +701,32 @@ def compare(old, new):
     }
 
 
+def interface_gaps(info):
+    """Compare starts with nonzero reported interface coverage to a header gap."""
+    raw = info["profile"].get("support_top_z_distance", "")
+    nominal = (
+        float(raw) if re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", raw) else None
+    )
+    if nominal is not None and not math.isfinite(nominal):
+        nominal = None
+    for index, start in enumerate(info["starts"]):
+        backing = start["backing"]
+        if start["bed"] or not backing or not backing["interface_pct"]:
+            continue
+        gap = backing["gap_mm"]
+        yield {
+            "layer": start["start"],
+            "xy_mm": start["xy_mm"],
+            "start_index": index,
+            "interface_layer": backing["layer"],
+            "interface_pct": backing["interface_pct"],
+            "gap_mm": gap,
+            "delta_from_profile_mm": round(gap - nominal, 4)
+            if nominal is not None
+            else None,
+        }
+
+
 def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
     info = {
         "profile": {},
@@ -675,6 +737,7 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         "support_lookback_mm": LOOKBACK_MM,
         "starts": [],
         "longest_bridge_mm": 0,
+        "base_model_mm2": 0.0,
     }
     starts = info["starts"]
     removal = RemovalCheck(scale)
@@ -725,6 +788,10 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
             num, labels, stats, centers = cv2.connectedComponentsWithStats(
                 current.pixels
             )
+            if n == 1:
+                info["base_model_mm2"] = round(
+                    int(stats[1:, cv2.CC_STAT_AREA].sum()) / scale**2, 2
+                )
             roots = {}
             for i in range(1, num):
                 patch, area = current.component(labels, stats, i)
@@ -809,6 +876,7 @@ def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
         info["min_backing_pct"] = min(
             (s["backing"] or {}).get("overlap_pct", 0) for s in starts if not s["bed"]
         )
+    info["interface_gaps"] = list(interface_gaps(info))
     rank_findings(info)
     info["access_counts"] = dict(Counter(e["access"] for e in removal.events))
     return info

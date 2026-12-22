@@ -344,6 +344,82 @@ class TestPaths(unittest.TestCase):
         tie = compare(review(0, 1), review(0.5))
         self.assertEqual(tie["changes"][0]["before"]["xy_mm"], [0, 0])
 
+    def test_header_changes_preserve_tool_lists_and_missing_fields(self):
+        body = plate(layer(0.2, 0.2, line(1, 4)))
+        a = scan(
+            b"; support_interface_speed = 45,45\n; tree_support_wall_count = -1\n; support_filament = 0\n; arbitrary_name = ignored\n"
+            + body
+        )
+        b = scan(
+            b"; support_interface_speed = 45,80\n; support_filament = 0\n; bridge_no_support = 1\n"
+            + body
+        )
+        self.assertEqual(a["profile"]["support_filament"], "0")
+        self.assertNotIn("arbitrary_name", a["profile"])
+        diff = compare(a, b)
+        self.assertEqual(
+            diff["profile_changes"],
+            {
+                "support_interface_speed": {"before": "45,45", "after": "45,80"},
+                "tree_support_wall_count": {"before": "-1", "after": None},
+                "bridge_no_support": {"before": None, "after": "1"},
+            },
+        )
+        self.assertEqual(diff["changes"], [])
+
+    def test_interface_gap_uses_actual_paths(self):
+        model = layer(0.64, 0.2, line(1, 4))
+        for role in ("Support", "Support interface"):
+            data = plate(layer(0.2, 0.2, line(1, 4, role)), model)
+            for raw, delta in (
+                ("0.28", -0.04),
+                ("0", 0.24),
+                ("0.3,0.2", None),
+                ("auto", None),
+                (None, None),
+            ):
+                header = (
+                    f"; support_top_z_distance = {raw}\n".encode()
+                    if raw is not None
+                    else b""
+                )
+                r = scan(header + data)
+                if role == "Support":
+                    self.assertEqual(r["interface_gaps"], [])
+                    continue
+                (gap,) = r["interface_gaps"]
+                self.assertEqual((gap["layer"], gap["interface_layer"]), (2, 1))
+                self.assertEqual(gap["gap_mm"], 0.24)
+                self.assertEqual(gap["delta_from_profile_mm"], delta)
+
+    def test_first_layer_excludes_brim_and_support(self):
+        model = line(1, 5)
+        other = line(7, 9, "Brim") + line(10, 14, "Support")
+        plain = scan(plate(layer(0.2, 0.2, model)))
+        mixed = scan(plate(layer(0.2, 0.2, model + other)))
+        self.assertGreater(mixed["base_support_mm2"], 0)
+        self.assertEqual(mixed["base_model_mm2"], plain["base_model_mm2"])
+        self.assertEqual(compare(plain, mixed)["delta"]["base_model_mm2"], 0)
+        lifted = scan(plate(layer(0.2, 0.2, other), layer(0.4, 0.2, model)))
+        self.assertEqual(lifted["base_model_mm2"], 0)
+
+    def test_concentric_starts_have_distinct_gap_records(self):
+        ring = line(7, 13, y=7) + "G1 Y13 E.1\nG1 X7 E.1\nG1 Y7 E.1\n"
+        data = plate(
+            layer(0.2, 0.2, ring.replace("Outer wall", "Support interface")),
+            layer(0.4, 0.2, line(9, 11, "Support interface")),
+            layer(0.8, 0.2, ring + line(9, 11)),
+        )
+        r = scan(data)
+        gaps = r["interface_gaps"]
+        self.assertEqual([g["start_index"] for g in gaps], [0, 1])
+        self.assertEqual(gaps[0]["xy_mm"], gaps[1]["xy_mm"])
+        self.assertEqual({g["gap_mm"] for g in gaps}, {0.2, 0.4})
+        for gap in gaps:
+            backing = r["starts"][gap["start_index"]]["backing"]
+            self.assertEqual(gap["interface_pct"], backing["interface_pct"])
+            self.assertEqual(gap["interface_layer"], backing["layer"])
+
     def test_plate_selection(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "test.3mf"

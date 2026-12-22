@@ -1,6 +1,6 @@
 ---
 name: h2c-support-engineering
-description: Review Bambu Studio H2C supports before printing or after a failure. Scan sliced plates for isolated starts, tall narrow supports, interface gaps and support between lips. Use for PLA or PETG, tower stability, release, annotated layer previews and comparing revisions.
+description: Review Bambu Studio H2C supports before printing or after a failure. Scan sliced plates for isolated starts, tall narrow supports, interface gaps and support between lips. Use for PLA or PETG, tower stability, release, annotated previews, comparing Studio settings and diagnosing support failures.
 ---
 
 # H2C support engineering
@@ -29,6 +29,24 @@ Exit 1 means incomplete analysis. Inspect the dialect or plate selection. Compar
 `member`, `sha256`, layer count, printer, nozzle and filament with the job.
 Do not infer a physical spool or nozzle assignment from the profile alone.
 
+## Choose the relevant guide
+
+Read the matching sections as needed. The guides work offline. Use the
+linked sources to recheck settings when Studio or the material changes.
+
+| Question | Guide | Start with |
+|---|---|---|
+| Why did a setting fail to change the paths? | [Bambu Studio settings](references/studio.md) | `profile`, `comparison.profile_changes`, `interface_gaps` and the object's overrides |
+| What failed first, and should we redesign or move support? | [Design and diagnosis](references/design.md) | `starts`, `slender_supports`, bridge anchors and the first visible defect |
+| Will the support release without damaging the part? | [Removal and materials](references/removal.md) | `removal_checks`, the interface material, tool access and actual residue |
+
+For each significant finding, give the measured XY and layers, the likely
+mechanism and a competing explanation. Pick one change and say what should
+differ in the reslice. Name the control and the physical check that would
+decide the outcome. Distinguish measured paths, preset intent, evidence
+from another printer and physical observations. Cite the relevant source
+when recommending a setting. If evidence conflicts, describe the uncertainty.
+
 ## Review a revision
 
 ```sh
@@ -50,6 +68,9 @@ where a later feature uses a different height.
   the same kind within 1 mm XY and 0.25 mm Z. The closest pair by XY
   distance plus absolute Z difference is matched first. Ties favor identical
   findings, then review order. Each location can match only once.
+  `comparison.profile_changes` compares the selected header fields as
+  strings. A null value means the field was absent. A setting can be
+  inactive or overridden. Identical headers can produce different paths.
   Check placement and orientation first. A moved part or changed sample can
   appear as a new and a missing finding. Verify both in Studio.
 - `--preview` writes a new PNG of up to six distinct priority locations.
@@ -67,6 +88,15 @@ where a later feature uses a different height.
 
 ## Interpret the measurements
 
+- `interface_gaps` lists elevated starts whose nearest overlapping
+  support has positive `interface_pct` after rounding to 0.1%. Use
+  `starts[start_index]` because two islands can share the same centroid.
+  A tiny overlap may represent an edge. Check the local coverage at
+  `--scale 40` before treating that gap as typical of the whole patch.
+  `delta_from_profile_mm` is the measured gap minus the header top Z
+  distance. A negative value means a tighter gap. Missing or non-scalar
+  settings give null. This comparison leaves the review flags unchanged.
+  Check actual Z increments and local overrides before adjusting a gap.
 - Read `slender_supports` even when `elevated_starts` is zero. The scanner follows
   connected support, transition and interface paths with XY overlap on
   consecutive support heights. It flags a continuous rise of at least 20 mm
@@ -98,7 +128,10 @@ where a later feature uses a different height.
   and compare a broader base, ties or a different orientation. Compare the
   old and new scans at the same scale and record the remaining physical check.
 
-- Check **base stability** separately. `base_support_components` and
+- Check **base stability** separately. `base_model_mm2` measures the union of
+  model paths on layer 1, excluding support and brim. This is plate-wide.
+  Check each object's feet and height even when there are no flags.
+  `base_support_components` and
   `base_support_mm2` count connected support footprints at layer 1 excluding
   brim. `brim_moves` counts tagged extrusion moves. Inspect local ties,
   narrow sections and height in Preview before blaming bed adhesion.
