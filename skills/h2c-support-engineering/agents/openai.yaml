@@ -1,4 +1,4 @@
 interface:
   display_name: "H2C Support Engineering"
-  short_description: "Check H2C support stability, isolated starts and release"
+  short_description: "Compare H2C supports and preview priority layers"
   default_prompt: "Use $h2c-support-engineering to scan the saved plate for slender supports, isolated starts, backing gaps and removal risks before printing."

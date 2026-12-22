@@ -6,12 +6,14 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import re
 import sys
+import tempfile
 import zipfile
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +46,7 @@ FIELDS = {
     "support_type",
     "print_sequence",
 }
+MOVE = re.compile(r"G1 X([-+0-9.]+) Y([-+0-9.]+) E([-+0-9.]+)")
 WORD = re.compile(r"([XYEIJ])([-+]?[0-9.]+)")
 LOOKBACK_MM = 1.0
 # Review prompts from the hanging-bin comparison, not material limits.
@@ -82,6 +85,7 @@ class Layer:
     z: float = 0
     height: float = 0
     model: list = field(default_factory=list)
+    bridges: list = field(default_factory=list)
     supports: list = field(default_factory=list)
 
 
@@ -126,6 +130,20 @@ def layers(stream, info):
                 ):
                     raise ValueError("Inconsistent Bambu layer numbering")
                 expected = total
+            elif layer is None and line.startswith("; total filament weight [g]"):
+                mass = sum(map(float, line.partition(":")[2].split(",")))
+                if not 0 <= mass < math.inf:
+                    raise ValueError("Invalid filament weight")
+                info["grams"] = round(mass, 3)
+            elif layer is None and "total estimated time:" in line:
+                parts = re.findall(
+                    r"(\d+)\s*([dhms])", line.split("total estimated time:")[1]
+                )
+                if parts:
+                    info["seconds"] = sum(
+                        int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit]
+                        for n, unit in parts
+                    )
             elif line.startswith("; total layer number:"):
                 expected = int(line.split(":")[1])
             elif line.startswith("; BambuStudio "):
@@ -141,7 +159,14 @@ def layers(stream, info):
             elif line.startswith("; Z_HEIGHT:"):
                 layer.z = float(line.split(":")[1])
             elif line.startswith("; LAYER_HEIGHT:"):
-                layer.height = float(line.split(":")[1])
+                # Studio repeats this annotation for individual features.
+                height = float(line.split(":")[1])
+                if not 0 < height < math.inf:
+                    raise ValueError("Invalid layer height")
+                if not layer.height:
+                    layer.height = height
+                elif abs(height - layer.height) > 1e-5:
+                    info.setdefault("feature_height_layers", set()).add(layer.number)
             elif line.startswith("; FEATURE:"):
                 role = line.split(":", 1)[1].strip()
             continue
@@ -156,16 +181,22 @@ def layers(stream, info):
         ):
             raise ValueError(f"Unsupported coordinate mode {cmd}")
         elif layer and cmd in ("G0", "G1", "G2", "G3"):
-            words = {a: float(b) for a, b in WORD.findall(code)}
             start = x, y
-            x, y = words.get("X", x), words.get("Y", y)
             if not absolute_xy:
                 raise ValueError("Expected absolute XY")
-            if "E" not in words or not any(k in words for k in "XYIJ"):
-                continue
+            # Most Studio moves have exactly these three fields.
+            match = MOVE.fullmatch(code)
+            if match:
+                x, y, e = map(float, match.groups())
+            else:
+                words = {a: float(b) for a, b in WORD.findall(code)}
+                x, y = words.get("X", x), words.get("Y", y)
+                if "E" not in words or words.keys().isdisjoint("XYIJ"):
+                    continue
+                e = words["E"]
             if not relative_e:
                 raise ValueError("Expected M83 relative extrusion")
-            if words["E"] <= 0:
+            if e <= 0:
                 continue
             if role in AUX:
                 if role == "Brim":
@@ -183,6 +214,8 @@ def layers(stream, info):
                 points = [start, (x, y)]
             if role in MODEL:
                 layer.model.append((points, width, 1))
+                if role in ("Bridge", "Internal bridge"):
+                    layer.bridges.append(points)
             elif role in ("Support", "Support transition", "Support interface"):
                 layer.supports.append(
                     (points, width, 2 if role == "Support interface" else 1)
@@ -193,6 +226,7 @@ def layers(stream, info):
                 )
     if not layer or (expected is not None and layer.number != expected):
         raise ValueError("Missing or incomplete Bambu Studio layer sequence")
+    info["feature_height_layers"] = sorted(info.get("feature_height_layers", ()))
     info["sha256"] = digest.hexdigest()
     yield layer
 
@@ -214,7 +248,7 @@ class Patch:
         return other.pixels[b - dy : d - dy, a - dx : c - dx][self.pixels[b:d, a:c]]
 
 
-def raster(paths, scale):
+def raster(paths, scale, center=None):
     # Keep only the active XY rectangle. Group adjacent lines of identical width.
     groups = []
     for points, width, kind in paths:
@@ -233,6 +267,9 @@ def raster(paths, scale):
     pad = max(t for _, t, _ in groups) + 2
     origin = np.floor(xy.min(axis=0) * scale).astype(int) - pad
     size = np.ceil(xy.max(axis=0) * scale).astype(int) - origin + pad
+    if center is not None:
+        size = np.array([480, 480])
+        origin = np.rint(np.array(center) * scale).astype(int) - size // 2
     if size.max() > 410 * scale or size.prod() > 60_000_000:
         raise ValueError("Large raster. Reduce --scale or check plate coordinates.")
     image = np.zeros(tuple(size[::-1]), np.uint8)
@@ -268,13 +305,14 @@ class SupportCheck:
         self.runs = {}
         self.events = {}
 
-    def update(self, layer, support):
+    def update(self, layer, support, model=None, model_z=0):
         bottom = layer.z - layer.height
         continuing = self.previous is not None and abs(bottom - self.z) < 0.002
         num, labels, stats, centers = cv2.connectedComponentsWithStats(support.pixels)
         runs = {}
         for i in range(1, num):
-            x, y, w, h, _ = map(int, stats[i])
+            x, y, w, h, pixels = map(int, stats[i])
+            area = round(pixels / self.scale**2, 4)
             mask = labels[y : y + h, x : x + w] == i
             # A rotated box catches thin diagonal runs. Include a pixel for
             # the two outer half pixels omitted by the center-to-center span.
@@ -286,13 +324,15 @@ class SupportCheck:
             if width > NARROW_MM:
                 continue
             parents = []
+            overlap = 0
+            patch = Patch(support.x + x, support.y + y, mask)
+            junction = False
             if continuing:
-                patch = Patch(support.x + x, support.y + y, mask)
-                parents = [
-                    self.runs[j]
-                    for j in np.unique(patch.sample(self.previous))
-                    if j in self.runs
-                ]
+                under = patch.sample(self.previous)
+                overlap = np.count_nonzero(under)
+                parent_ids = set(np.unique(under)) - {0}
+                junction = len(parent_ids) > 1
+                parents = [self.runs[j] for j in sorted(parent_ids) if j in self.runs]
             if parents:
                 # At a merge continue the longest run. At a split keep the
                 # highest descendant per origin instead of repeating alerts.
@@ -309,8 +349,35 @@ class SupportCheck:
                     ],
                     "first_width_mm": round(width, 3),
                     "max_width_mm": 0,
+                    "first_area_mm2": area,
+                    "base_support_overlap_mm2": round(overlap / self.scale**2, 4),
+                    "base_model_projection_mm2": round(
+                        np.count_nonzero(patch.sample(model)) / self.scale**2, 4
+                    )
+                    if model and -0.001 <= bottom - model_z <= LOOKBACK_MM
+                    else None,
+                    "last_junction_mm": round(bottom, 4),
+                    "max_between_junctions_mm": 0,
+                    "min_area_mm2": area,
+                    "min_width_mm": width,
+                    "largest_drop_pct": 0,
+                    "last_area_mm2": area,
+                    "neck_layer": layer.number,
                 }
+            if junction:
+                run["last_junction_mm"] = round(bottom, 4)
+            run["max_between_junctions_mm"] = max(
+                run["max_between_junctions_mm"],
+                round(layer.z - run["last_junction_mm"], 4),
+            )
             run["max_width_mm"] = max(run["max_width_mm"], round(width, 3))
+            if area < run["min_area_mm2"]:
+                run.update(min_area_mm2=area, neck_layer=layer.number)
+            drop = round(100 * (1 - area / run["last_area_mm2"]), 1)
+            if drop > run["largest_drop_pct"]:
+                run.update(largest_drop_pct=drop, drop_layer=layer.number)
+            run["last_area_mm2"] = area
+            run["min_width_mm"] = min(width, run["min_width_mm"])
             runs[i] = run
             rise = layer.z - run["bottom_mm"]
             if rise >= RISE_MM - 1e-5:
@@ -321,6 +388,8 @@ class SupportCheck:
                     last=layer.number,
                     top_mm=round(layer.z, 4),
                     rise_mm=round(rise, 4),
+                    min_width_mm=round(run["min_width_mm"], 3),
+                    rise_to_width=round(rise / run["min_width_mm"], 2),
                 )
         self.previous = Patch(support.x, support.y, labels)
         self.runs = runs
@@ -339,6 +408,32 @@ class RemovalCheck:
         self.first = np.zeros(shape, np.int32)
         self.last = np.zeros(shape, np.int32)
         self.events = []
+        self.walls = {}
+
+    def access(self, n, y, x):
+        """Test a point at the sampled support height against model walls."""
+        if n not in self.walls:
+            return "unknown"
+        wall = self.walls[n][1]
+        y, x = y - self.offset - wall.y, x - self.offset - wall.x
+        mask = cv2.dilate(wall.pixels, np.ones((3, 3), np.uint8))
+        h, w = mask.shape
+        if not (0 <= y < h and 0 <= x < w):
+            return "accessible"
+        if mask[y, x]:
+            return "restricted"
+        if not all(
+            a.any() for a in (mask[y, :x], mask[y, x:], mask[:y, x], mask[y:, x])
+        ):
+            return "accessible"
+        _, _, _, (left, top, width, height) = cv2.floodFill(
+            mask, None, (int(x), int(y)), 2
+        )
+        return (
+            "restricted"
+            if left == 0 or top == 0 or left + width == w or top + height == h
+            else "potentially_trapped"
+        )
 
     def indices(self, patch):
         dy, dx = -patch.y % self.step, -patch.x % self.step
@@ -352,21 +447,44 @@ class RemovalCheck:
         return y, x
 
     def update(self, layer, model, support):
+        while self.walls:
+            n = next(iter(self.walls))
+            if layer.z - layer.height - self.walls[n][0] <= 3.0001:
+                break
+            del self.walls[n]
         if model:
             pos = self.indices(model)
             first = self.first[pos]
             gap = layer.z - layer.height - self.floor[pos]
             hit = (first > 0) & (gap > 0) & (gap <= 3.0001)
             if hit.any():
-                k = np.flatnonzero(hit)[np.argmin(gap[hit])]
+                # A free edge can hide a trapped one on the same roof.
+                indices = np.flatnonzero(hit)
+                closest = indices[gap[hit].argmin()]
+                probes = {closest}
+                for axis in pos:
+                    points = axis[hit]
+                    probes.update((indices[points.argmin()], indices[points.argmax()]))
+                order = ("accessible", "unknown", "restricted", "potentially_trapped")
+                samples = {}
+                for j in sorted(probes):
+                    row, col = (axis[j] for axis in pos)
+                    n = int(self.last[row, col])
+                    samples[j] = (self.access(n, row, col), n)
+                k = max(samples, key=lambda j: order.index(samples[j][0]))
+                access, sample_layer = samples[k]
                 self.events.append(
                     {
                         "roof_layer": layer.number,
+                        "roof_mm": round(layer.z, 4),
+                        "sample_layer": sample_layer,
+                        "access": access,
+                        "probes": len(samples),
                         "support_layers": [
                             int(first[hit].min()),
                             int(self.last[pos][hit].max()),
                         ],
-                        "min_slot_mm": round(float(gap[k]), 3),
+                        "min_slot_mm": round(float(gap[closest]), 3),
                         "projected_mm2": round(float(hit.sum()) * self.pitch**2, 3),
                         "sample_xy_mm": [
                             round((int(axis[k]) - self.offset) * self.pitch, 3)
@@ -377,6 +495,15 @@ class RemovalCheck:
             self.floor[pos] = layer.z
             self.first[pos] = 0
         if support:
+            if model:
+                step = self.step
+                dx, dy = -model.x % step, -model.y % step
+                walls = model.pixels[dy::step, dx::step].copy()
+                if walls.size:
+                    self.walls[layer.number] = (
+                        layer.z,
+                        Patch((model.x + dx) // step, (model.y + dy) // step, walls),
+                    )
             pos = self.indices(support)
             mark = (self.floor[pos] > 0) & (self.floor[pos] < layer.z - 0.001)
             pos = tuple(axis[mark] for axis in pos)
@@ -384,7 +511,135 @@ class RemovalCheck:
             self.last[pos] = layer.number
 
 
-def analyze(stream, scale=20, small=1.0, long=10):
+def bridge_span(paths, patches, scale):
+    """Longest continuous unbacked part of an extrusion centerline."""
+    longest = run = 0.0
+    end = None
+    last = None
+    for path in paths:
+        for a, b in itertools.pairwise(path):
+            if last != a:
+                run = 0
+            last = b
+            length = math.dist(a, b)
+            count = max(1, math.ceil(length * scale))
+            t = (np.arange(count) + 0.5) / count
+            x, y = (
+                np.rint((u + t * (v - u)) * scale).astype(int) for u, v in zip(a, b)
+            )
+            free = np.ones(count, bool)
+            for p in patches:
+                h, w = p.pixels.shape
+                inside = (x >= p.x) & (x < p.x + w) & (y >= p.y) & (y < p.y + h)
+                free[inside] &= p.pixels[y[inside] - p.y, x[inside] - p.x] == 0
+            edges = np.flatnonzero(np.diff(free, prepend=False, append=False))
+            if not edges.size:
+                run = 0
+                continue
+            spans = (edges[1::2] - edges[::2]) * length / count
+            if free[0]:
+                spans[0] += run
+            best = spans.argmax()
+            if spans[best] > longest:
+                longest = float(spans[best])
+                j = edges[2 * best + 1] - 1
+                end = [int(x[j]) / scale, int(y[j]) / scale]
+            run = spans[-1] if free[-1] else 0
+    return round(longest, 3), end
+
+
+def findings(report):
+    """Rank prompts without discarding any original flags."""
+    for s in report["starts"]:
+        if s["flags"]:
+            high = len(s["flags"]) > 1 or not s["backing"]
+            yield {
+                "priority": "high" if high else "medium",
+                "kind": "start",
+                "layer": s["start"],
+                "xy_mm": s["xy_mm"],
+                "z_mm": s["z_mm"],
+                "flags": s["flags"],
+                "area_mm2": s["first_mm2"],
+                "isolated_layers": s["isolated_layers"],
+                "backing_pct": (s["backing"] or {}).get("overlap_pct", 0),
+                "gap_mm": (s["backing"] or {}).get("gap_mm"),
+            }
+    for s in report["slender_supports"]:
+        yield {
+            "priority": "high",
+            "kind": "tower",
+            "layer": s["start"],
+            "xy_mm": s["xy_mm"],
+            "z_mm": s["bottom_mm"],
+            "rise_mm": s["rise_mm"],
+            "min_width_mm": s["min_width_mm"],
+            "min_area_mm2": s["min_area_mm2"],
+            "max_between_junctions_mm": s["max_between_junctions_mm"],
+        }
+    for s in report["removal_checks"]:
+        rank = {"accessible": "low", "potentially_trapped": "high"}.get(
+            s["access"], "medium"
+        )
+        yield {
+            "priority": rank,
+            "kind": "slot",
+            "layer": s["roof_layer"],
+            "xy_mm": s["sample_xy_mm"],
+            "z_mm": s["roof_mm"],
+            "sample_layer": s["sample_layer"],
+            "access": s["access"],
+            "area_mm2": s["projected_mm2"],
+        }
+
+
+def compare(old, new):
+    """Greedy spatial pairing for revisions in the same plate coordinates."""
+    remaining = list(old["review"])
+    changes = []
+    for item in new["review"]:
+        candidates = [
+            a
+            for a in remaining
+            if a["kind"] == item["kind"]
+            and abs(a["z_mm"] - item["z_mm"]) <= 0.25
+            and math.dist(a["xy_mm"], item["xy_mm"]) <= 1
+        ]
+        if not candidates:
+            changes.append({"new": item})
+            continue
+        match = min(
+            candidates,
+            key=lambda a: (
+                math.dist(a["xy_mm"], item["xy_mm"]) + abs(a["z_mm"] - item["z_mm"])
+            ),
+        )
+        remaining.remove(match)
+        if match != item:
+            changes.append({"before": match, "after": item})
+    return {
+        "previous_sha256": old["sha256"],
+        "delta": {
+            k: round(new[k] - old[k], 4)
+            for k in (
+                "grams",
+                "seconds",
+                "base_support_mm2",
+                "base_support_components",
+                "elevated_starts",
+                "longest_bridge_mm",
+                "layer_span_mm",
+                "max_narrow_rise_mm",
+                "min_backing_pct",
+            )
+            if k in old and k in new
+        },
+        "changes": changes,
+        "no_longer_detected": remaining,
+    }
+
+
+def analyze(stream, scale=20, small=1.0, long=10, span_layer=None):
     info = {
         "profile": {},
         "brim_moves": 0,
@@ -393,6 +648,7 @@ def analyze(stream, scale=20, small=1.0, long=10):
         "long_layers": long,
         "support_lookback_mm": LOOKBACK_MM,
         "starts": [],
+        "longest_bridge_mm": 0,
     }
     starts = info["starts"]
     removal = RemovalCheck(scale)
@@ -417,7 +673,7 @@ def analyze(stream, scale=20, small=1.0, long=10):
         support = raster(layer.supports, scale) if layer.supports else None
         if support:
             support_last = n
-            stability.update(layer, support)
+            stability.update(layer, support, prev, prev_z)
         if n == 1:
             info["base_support_mm2"] = (
                 round(np.count_nonzero(support.pixels) / scale**2, 2) if support else 0
@@ -428,6 +684,20 @@ def analyze(stream, scale=20, small=1.0, long=10):
         current = None
         if layer.model:
             current = raster(layer.model, scale)
+            if layer.bridges or span_layer == n:
+                below = [p for _, z, p in history if -0.001 <= bottom - z <= 0.4]
+                if prev and abs(bottom - prev_z) < 0.002:
+                    below.append(prev)
+                if span_layer == n:
+                    span, end = bridge_span((m[0] for m in layer.model), below, scale)
+                    info.update(
+                        span_layer=n, layer_span_mm=span, layer_span_end_xy_mm=end
+                    )
+                span, end = bridge_span(layer.bridges, below, scale)
+                if span > info["longest_bridge_mm"]:
+                    info.update(
+                        longest_bridge_mm=span, bridge_layer=n, bridge_end_xy_mm=end
+                    )
             num, labels, stats, centers = cv2.connectedComponentsWithStats(
                 current.pixels
             )
@@ -480,6 +750,8 @@ def analyze(stream, scale=20, small=1.0, long=10):
         removal.update(layer, current, support)
         if support:
             history.append((n, layer.z, support))
+    if span_layer is not None and "layer_span_mm" not in info:
+        raise ValueError("Requested span layer has no model paths")
     if not starts:
         raise ValueError("No model extrusions detected")
     info.update(layers=n, last_support_layer=support_last)
@@ -504,18 +776,176 @@ def analyze(stream, scale=20, small=1.0, long=10):
     info["slender_supports"] = sorted(
         stability.events.values(), key=lambda event: event["start"]
     )
-    info["flagged_layers"] = sorted(
-        {s["start"] for s in starts if s["flags"]}
-        | {event["start"] for event in info["slender_supports"]}
-        | {event["roof_layer"] for event in removal.events}
+    info["max_narrow_rise_mm"] = max(
+        (r["rise_mm"] for r in info["slender_supports"]), default=0
     )
+    if info["elevated_starts"]:
+        info["min_backing_pct"] = min(
+            (s["backing"] or {}).get("overlap_pct", 0) for s in starts if not s["bed"]
+        )
+    info["review"] = sorted(
+        findings(info),
+        key=lambda item: (
+            ("high", "medium", "low").index(item["priority"]),
+            item["kind"] == "slot",
+            -item.get("isolated_layers", 0),
+            -item.get("area_mm2", 0) if item["kind"] == "slot" else 0,
+            item["layer"],
+        ),
+    )
+    info["flagged_layers"] = sorted({item["layer"] for item in info["review"]})
+    info["access_counts"] = dict(Counter(e["access"] for e in removal.events))
     return info
+
+
+def scan(path, plate, args):
+    """Only cache complete numerical results, never file names or comparison state."""
+    settings = (args.scale, args.small, args.long, args.span_layer)
+    with open_plate(path, plate) as (stream, name):
+        if args.cache:
+            digest = hashlib.sha256()
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+            sha = digest.hexdigest()
+            key = hashlib.sha256(
+                Path(__file__).read_bytes()
+                + repr((sha, settings, cv2.__version__, np.__version__)).encode()
+            )
+            args.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+            entry = args.cache / (key.hexdigest() + ".json")
+            if entry.is_file():
+                try:
+                    cached = json.loads(entry.read_bytes())
+                    if (
+                        cached["sha256"] == sha
+                        and "review" in cached
+                        and "flagged_layers" in cached
+                    ):
+                        return dict(cached, member=name, cache_hit=True)
+                except (ValueError, KeyError, TypeError):
+                    pass
+            stream.seek(0)
+        report = analyze(stream, *settings)
+        if args.cache:
+            if report["sha256"] != sha:
+                raise ValueError("Input changed during scan")
+            with tempfile.NamedTemporaryFile(dir=args.cache, delete=False) as f:
+                f.write(json.dumps(report, allow_nan=False).encode())
+            Path(f.name).replace(entry)
+        return dict(report, member=name, cache_hit=False)
+
+
+def preview(stream, report, destination):
+    """Re-render only the top six local windows at 40 pixels/mm."""
+    items = report["preview"] = []
+    tiles = []
+    for item in report["review"]:
+        if len(items) == 6:
+            break
+        if any(
+            a["kind"] == item["kind"]
+            and math.dist(a["xy_mm"], item["xy_mm"]) < 3
+            and abs(a["z_mm"] - item["z_mm"]) < 3
+            for a in items
+        ):
+            continue
+        items.append({**item, "view_layer": item.get("sample_layer", item["layer"])})
+        tiles.append(np.full((480, 480, 3), (40, 30, 22), np.uint8))
+    if items:
+        meta = {"profile": {}}
+        for layer in layers(stream, meta):
+            for item, tile in zip(items, tiles):
+                if layer.number != item["view_layer"]:
+                    continue
+                x, y = item["xy_mm"]
+                for paths, palette in (
+                    (layer.model, [(226, 210, 188)]),
+                    (layer.supports, [(174, 189, 35), (60, 188, 250)]),
+                ):
+                    if paths:
+                        mask = raster(paths, 40, (x, y)).pixels[::-1]
+                        if (
+                            paths is layer.model
+                            and item["kind"] == "start"
+                            and mask[239, 240]
+                        ):
+                            # Refine only when the centroid selects a complete local island.
+                            area, _, _, (u, v, w, h) = cv2.floodFill(
+                                mask.copy(), None, (240, 239), 2
+                            )
+                            if u and v and u + w < 480 and v + h < 480:
+                                item["local_area_mm2"] = round(area / 40**2, 4)
+                        for i, color in enumerate(palette, 1):
+                            tile[mask == i] = color
+                cv2.circle(tile, (240, 239), 28, (100, 101, 255), 3, cv2.LINE_AA)
+                tile[:65] = tile[-34:] = (40, 30, 22)
+                for row, label in [
+                    (
+                        27,
+                        f"{item['priority'].upper()}   {item['kind']}   /   layer {layer.number}",
+                    ),
+                    (52, f"X {x:.2f}   Y {y:.2f} mm"),
+                    (468, "12 mm wide   +Y up    " + item.get("access", "")),
+                ]:
+                    cv2.putText(
+                        tile,
+                        label,
+                        (14, row),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.62,
+                        (245, 245, 245),
+                        1,
+                        cv2.LINE_AA,
+                    )
+        if report["sha256"] != meta["sha256"]:
+            raise ValueError("Input changed during preview")
+    else:
+        tiles = [np.zeros((100, 480, 3), np.uint8)]
+        cv2.putText(
+            tiles[0],
+            "No flagged locations",
+            (15, 56),
+            0,
+            0.8,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+    cols = min(len(tiles), 3)
+    while len(tiles) % cols:
+        tiles.append(np.zeros_like(tiles[0]))
+    image = np.vstack(
+        [np.hstack(tiles[i : i + cols]) for i in range(0, len(tiles), cols)]
+    )
+    with destination.open("xb") as f:
+        f.write(cv2.imencode(".png", image)[1].tobytes())
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("file", type=Path)
     p.add_argument("--plate", type=int)
+    p.add_argument(
+        "--span-layer",
+        type=int,
+        help="check all model centerlines on this layer, including untagged overhangs",
+    )
+    p.add_argument(
+        "--compare", type=Path, help="earlier sliced plate in the same coordinates"
+    )
+    p.add_argument(
+        "--compare-plate",
+        type=int,
+        help="earlier plate number (defaults to --plate for archives)",
+    )
+    p.add_argument(
+        "--cache", type=Path, help="private local directory for reusable scan results"
+    )
+    p.add_argument(
+        "--preview",
+        type=Path,
+        help="new PNG for up to six priority locations at 40 pixels/mm",
+    )
     p.add_argument(
         "--scale", type=int, choices=range(10, 51), metavar="10..50", default=20
     )
@@ -531,14 +961,29 @@ def main(argv=None):
         help="exit 2 after reporting flagged layers for preprint review",
     )
     args = p.parse_args(argv)
+    if args.compare_plate is not None and not args.compare:
+        p.error("--compare-plate requires --compare")
     if not 0 < args.small < math.inf or args.long < 1:
         p.error("thresholds must be positive and finite")
-    cv2.setNumThreads(1)
+    cv2.setNumThreads(2)
     try:
-        with open_plate(args.file, args.plate) as (stream, name):
-            report = analyze(stream, args.scale, args.small, args.long)
-            report["member"] = name
-    except (ValueError, OverflowError, OSError, zipfile.BadZipFile, cv2.error) as e:
+        report = scan(args.file, args.plate, args)
+        if args.compare:
+            plate = args.compare_plate
+            if plate is None and args.compare.suffix.lower() != ".gcode":
+                plate = args.plate
+            report["comparison"] = compare(scan(args.compare, plate, args), report)
+        if args.preview:
+            with open_plate(args.file, args.plate) as (stream, _):
+                preview(stream, report, args.preview)
+    except (
+        ValueError,
+        IndexError,
+        OverflowError,
+        OSError,
+        zipfile.BadZipFile,
+        cv2.error,
+    ) as e:
         print(f"Analysis incomplete: {e}", file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2, allow_nan=False))

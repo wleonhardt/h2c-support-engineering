@@ -8,7 +8,7 @@ import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from analyze import analyze, main, open_plate
+from analyze import analyze, compare, main, open_plate
 
 
 def line(x, end, role="Outer wall", y=10):
@@ -57,6 +57,9 @@ class TestPaths(unittest.TestCase):
             (run,) = report["slender_supports"]
             self.assertEqual((run["start"], run["last"]), (2, 101))
             self.assertEqual((run["bottom_mm"], run["rise_mm"]), (0.4, 20))
+            self.assertAlmostEqual(run["max_between_junctions_mm"], 20)
+            self.assertGreater(run["rise_to_width"], 5)
+            self.assertGreater(run["base_model_projection_mm2"], 0)
             self.assertAlmostEqual(run["max_width_mm"], 3.4, delta=0.1)
             self.assertAlmostEqual(run["xy_mm"][0], 14, delta=0.1)
         self.assertFalse(scan(plate(base, *tower[:-1]))["slender_supports"])
@@ -154,6 +157,129 @@ class TestPaths(unittest.TestCase):
         ):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 scan(wrong)
+
+    def test_feature_height_preserves_model_continuity(self):
+        wall = line(1, 5)
+        bridge = line(10, 12, "Internal bridge")
+        extra = "; LAYER_HEIGHT: 0.1\n"
+        result = scan(
+            plate(layer(0.2, 0.2, wall), layer(0.4, 0.2, wall + extra + bridge))
+        )
+        self.assertEqual(result["feature_height_layers"], [2])
+        self.assertEqual(result["elevated_starts"], 1)
+        self.assertEqual(result["review"][0]["xy_mm"], [11, 10])
+        self.assertEqual(result["longest_bridge_mm"], 2)
+
+    def test_span_counts_only_unbacked_length(self):
+        data = plate(
+            layer(0.2, 0.2, line(1, 3) + line(8, 10)),
+            layer(0.4, 0.2, line(1, 5, "Bridge") + "G1 X10 E.1\n"),
+        )
+        self.assertAlmostEqual(scan(data)["longest_bridge_mm"], 4.6, delta=0.1)
+        supported = data.replace(
+            b"; CHANGE_LAYER\n; Z_HEIGHT: 0.4",
+            line(3, 8, "Support").encode() + b"; CHANGE_LAYER\n; Z_HEIGHT: 0.4",
+        )
+        self.assertEqual(scan(supported)["longest_bridge_mm"], 0)
+        untagged = data.replace(b"Bridge", b"Outer wall")
+        result = analyze(io.BytesIO(untagged), span_layer=2)
+        self.assertEqual(result["longest_bridge_mm"], 0)
+        self.assertAlmostEqual(result["layer_span_mm"], 4.6, delta=0.1)
+        self.assertAlmostEqual(result["layer_span_end_xy_mm"][0], 7.8, delta=0.1)
+        with self.assertRaises(ValueError):
+            analyze(io.BytesIO(untagged), span_layer=3)
+
+    def test_removal_paths_keep_review(self):
+        floor = line(9, 11)
+        ring = line(5, 15, y=5) + "G1 Y15 E.1\nG1 X5 E.1\nG1 Y5 E.1\n"
+        for walls, access in [
+            (ring, "potentially_trapped"),
+            (line(1, 3), "accessible"),
+            ("", "unknown"),
+            (line(9, 11, y=10.1), "restricted"),
+        ]:
+            with self.subTest(access=access):
+                r = scan(
+                    plate(
+                        layer(0.2, 0.2, floor),
+                        layer(0.4, 0.2, walls + line(9, 11, "Support")),
+                        layer(0.6, 0.2, floor),
+                    )
+                )
+                self.assertEqual(r["access_counts"], {access: 1})
+                self.assertIn(3, r["flagged_layers"])
+
+    def test_revision_cache_and_local_view(self):
+        def run(*args, code=0):
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(
+                    main(
+                        [
+                            str(path),
+                            "--cache",
+                            str(root / "cache"),
+                            "--fail-on-review",
+                            *map(str, args),
+                        ]
+                    ),
+                    code,
+                )
+            return json.loads(out.getvalue())
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "new.gcode"
+            old = root / "old.gcode"
+            image = root / "view.png"
+            base = layer(0.2, 0.2, line(1, 4))
+            header = b"; total filament weight [g] : 2,3\n; model printing time: 1h; total estimated time: 1h 2m 3s\n"
+            old.write_bytes(header + plate(base))
+            path.write_bytes(
+                header.replace(b"2,3", b"2,4").replace(b"2m", b"3m")
+                + plate(base, layer(0.4, 0.2, line(7, 7.4)))
+            )
+            r = run("--compare", old, "--preview", image, code=2)
+            self.assertFalse(r["cache_hit"])
+            self.assertEqual(r["comparison"]["delta"]["seconds"], 60)
+            self.assertEqual(r["comparison"]["delta"]["grams"], 1)
+            self.assertEqual(r["comparison"]["changes"][0]["new"]["layer"], 2)
+            self.assertTrue(image.read_bytes().startswith(b"\x89PNG"))
+            self.assertGreater(r["preview"][0]["local_area_mm2"], 0)
+            hit = run(code=2)
+            self.assertTrue(hit["cache_hit"])
+            self.assertNotIn("comparison", hit)
+            self.assertNotIn("preview", hit)
+            self.assertFalse(run("--scale", "30", code=2)["cache_hit"])
+            path.write_bytes(plate(base))
+            self.assertFalse(run()["cache_hit"])
+
+    def test_open_probe_does_not_hide_enclosed_probe(self):
+        top = line(1, 3) + line(9, 11)
+        walls = line(5, 15, y=5) + "G1 Y15 E.1\nG1 X5 E.1\nG1 Y5 E.1\n"
+        middle = walls + line(1, 3, "Support") + line(9, 11, "Support")
+        report = scan(
+            plate(layer(0.2, 0.2, top), layer(0.4, 0.2, middle), layer(0.6, 0.2, top))
+        )
+        (slot,) = report["removal_checks"]
+        self.assertGreater(slot["probes"], 1)
+        self.assertEqual(slot["access"], "potentially_trapped")
+        self.assertGreater(slot["sample_xy_mm"][0], 5)
+
+    def test_pair_nearby_revisions_only_once(self):
+        base = layer(0.2, 0.2, line(1, 3))
+
+        def revision(*tips):
+            return scan(
+                plate(base, layer(0.4, 0.2, "".join(line(x, x + 0.1) for x in tips)))
+            )
+
+        before = revision(8, 20)
+        after = revision(7.6, 8.4)
+        diff = compare(before, after)
+        self.assertEqual(len(diff["no_longer_detected"]), 1)
+        self.assertEqual(len(diff["changes"]), 2)
+        self.assertEqual(sum("new" in c for c in diff["changes"]), 1)
+        self.assertFalse(compare(before, before)["changes"])
 
     def test_plate_selection(self):
         with tempfile.TemporaryDirectory() as temp:

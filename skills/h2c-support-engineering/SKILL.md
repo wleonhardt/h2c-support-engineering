@@ -1,6 +1,6 @@
 ---
 name: h2c-support-engineering
-description: Review Bambu Studio H2C supports before printing or after a failure. Scan sliced plates for isolated starts, tall narrow supports, interface gaps and support between lips. Use for PLA or PETG, tower stability, release, hose tips and comparing revisions.
+description: Review Bambu Studio H2C supports before printing or after a failure. Scan sliced plates for isolated starts, tall narrow supports, interface gaps and support between lips. Use for PLA or PETG, tower stability, release, annotated layer previews and comparing revisions.
 ---
 
 # H2C support engineering
@@ -29,6 +29,38 @@ Exit 1 means incomplete analysis. Inspect the dialect or plate selection. Compar
 `member`, `sha256`, layer count, printer, nozzle and filament with the job.
 Do not infer a physical spool or nozzle assignment from the profile alone.
 
+## Review a revision
+
+```sh
+uv run scripts/analyze.py revised.gcode.3mf --plate 1 --compare prior.gcode.3mf \
+  --preview review.png --cache "$HOME/.cache/h2c-support" --fail-on-review
+```
+
+All three options are independent. Keep reports, images and caches private.
+The first height annotation defines the layer. Check `feature_height_layers`
+where a later feature uses a different height.
+
+- Start with `review`. High priority covers slender towers, possibly enclosed
+  samples, missing backing and starts with multiple flags. Medium covers other
+  flagged starts and uncertain or restricted access. Low means the sampled
+  points have straight exits. Every priority still triggers review.
+- `--compare` subtracts the earlier plate from the current one. Use
+  `--compare-plate N` if the old archive uses another plate number. Time in
+  seconds and mass in grams are Studio estimates when available. Pairing uses
+  the nearest remaining finding of the same kind within 1 mm XY and 0.25 mm Z.
+  Check placement and orientation first. A moved part or changed sample can
+  appear as a new and a missing finding. Verify both in Studio.
+- `--preview` writes a new PNG of up to six distinct priority locations.
+  Each panel is 12 mm wide at 40 pixels/mm, with positive Y up. Gray shows
+  model, teal support and yellow interface. Red circles mark the sample
+  or centroid. Slots show the sampled support layer below the roof.
+  `preview[].local_area_mm2` remeasures a start when its centroid lands
+  inside a complete local component. Confirm ambiguous shapes at full scale.
+- `--cache` reuses a scan by plate G-code SHA-256, settings, analyzer source
+  and library versions. The cache stores JSON including profile metadata.
+  Use a trusted local directory. Omit the option for an independent scan.
+  Previews still read the toolpaths.
+
 ## Interpret the measurements
 
 - Read `slender_supports` even when `elevated_starts` is zero. The scanner follows
@@ -39,7 +71,21 @@ Do not infer a physical spool or nozzle assignment from the profile alone.
   `xy_mm` locates the first narrow section. `bottom_mm` is its underside.
   `last` and `top_mm` follow the highest descendant after a split. At a merge
   the longest run continues. A broad layer or loss of contact resets the run.
-  The box includes voids. It cannot measure stiffness, real bonding or bracing.
+  The box includes voids. Compare rise divided by minimum width,
+  deposited area at the start and narrowest section, and the largest
+  percentage area drop between layers. Check splits at the reported drop.
+  Base overlap uses contiguous support and a separate projection onto the
+  most recent model layer within 1 mm. Neither proves bonding.
+  `max_between_junctions_mm` measures vertical separation between support
+  merges or run ends. A merge may provide no useful bracing.
+- `longest_bridge_mm` samples continuous centerlines tagged Bridge or
+  Internal bridge at raster pitch. Backing includes contiguous model and
+  projected support within 0.4 mm below the underside. Check the reported
+  layer and both anchors. Zero can mean no tagged bridge moves. Inspect
+  untagged overhangs with `--span-layer N`. This checks all model paths
+  on that layer and reports the longest unbacked path and its last sampled
+  XY. Compare only aligned layers. A curved extrusion can exceed the
+  straight gap. Span measurements alone do not trigger a flag.
 - In Preview inspect the first contact, especially above a slope, then
   follow the support to its roof. Check for thin walls, weak ties, nozzle
   travel across the tip and removal access. Check wide or interrupted
@@ -67,8 +113,15 @@ Do not infer a physical spool or nozzle assignment from the profile alone.
   3 mm high on a roughly 0.2 mm grid. Start with the largest projected areas.
   Inspect from the indicated sample XY through the roof. Find actual tool
   access, grip, break lines and a withdrawal path that clears fragile lips.
-  This screen cannot establish bonding or lateral escape.
-- `flagged_layers` combines start flags and removal roofs. An empty list
+  The tightest point and XY extremes give up to five probes per roof.
+  Each tests the last support layer there, with model walls expanded by
+  one grid cell. The most restrictive probe sets the label. A clear
+  cardinal ray is accessible. A blocked starting point or winding exit
+  is restricted. An enclosed flood fill is potentially trapped. Missing
+  same-layer model data gives unknown. Multiple slots can share one roof.
+  Inspect the entire area even for accessible points. Tool size, intact
+  removal, bonding and out-of-plane paths remain untested.
+- `flagged_layers` combines flagged starts, tower starts and removal roofs. An empty list
   still needs bridge, overhang and release review. The helper groups
   nominal extrusion widths and XY arcs at 20 pixels/mm. Compare
   `--scale 40` for borderline cases. Raster contact can vary by a pixel.
